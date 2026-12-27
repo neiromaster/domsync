@@ -163,7 +163,7 @@ After a successful sync the `-` lines disappear from the local file: the domain 
 
 Within each section, patterns are sorted; section order is otherwise preserved; the `other_section` is last. The local file is rewritten as a snapshot of the merged state, comments included. When the local file has sections, the provider file contains `# [section]` headers followed by the same sorted patterns; a flat local file produces a flat provider file. Provider-only domains are added to `other_section`; if the local file already has that section it is reused, so a second one is never created.
 
-A missing local file is treated as an empty list, so the first run bootstraps the local snapshot from the provider file: every provider-only domain is adopted and written locally. An empty local file with an empty provider file is a no-op. A plan whose final list would be empty while the provider file is not is an error: domsync refuses to wipe the provider file.
+A missing local file is treated as an empty list if its parent directory already exists, so the first run bootstraps the local snapshot from the provider file: every provider-only domain is adopted and written locally. An empty local file with an empty provider file is a no-op. A plan whose final list would be empty while the provider file is not is an error: domsync refuses to wipe the provider file.
 
 Concurrent runs are refused. A run holds an exclusive lock on a hidden `.<name>.lock` file next to the config, where `<name>` is the config file name without its extension, from the moment the configuration is loaded until every write and post-write command has finished, so a cron job and a manual run cannot interleave their reads and writes. For `domsync.yaml` that file is `.domsync.lock`; two configs with different file names get different locks and can run at the same time. On Windows the file is also marked with the hidden attribute, since a leading dot alone does not hide it there. The lock file stays on disk after the run; the lock itself is released by the operating system when the process exits, including after a crash.
 
@@ -208,7 +208,7 @@ File (pair) keys:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `source` | path | required in version 2 | Local domain list, resolved relative to the config file. A regular file or absent; absent means an empty list. Must be unique across the whole config. |
+| `source` | path | required in version 2 | Local domain list, resolved relative to the config file. A regular file or an absent filename in an existing directory; absence means an empty list. Must be unique across the whole config. |
 | `target` | string | required | Absolute path of the provider file on that server; a trailing `/` is rejected. Must be unique for the SSH host, port and user. |
 | `other_section` | string | `other` | Section that receives provider-only domains. |
 | `mode` | string | `0644` | Octal permissions for the written provider file, between `0001` and `0777`. Quote it in YAML. |
@@ -242,7 +242,7 @@ This uses the current configuration and runs commands from the indicated positio
 
 **Host keys are always verified.** This is true for key-file authentication and for ssh-agent authentication alike. There is no trust-on-first-use mode.
 
-Config validation runs before SSH is dialled: a missing key file, a missing `known_hosts`, an empty `ssh_key` with `SSH_AUTH_SOCK` unset, or a `source` that is not a regular file fails with exit code 1 before any connection is attempted. Disabled servers are exempt from these filesystem checks.
+Config validation runs before SSH is dialled: a missing key file, a missing `known_hosts`, an empty `ssh_key` with `SSH_AUTH_SOCK` unset, or an enabled `source` with a missing parent directory or a non-regular file fails with exit code 1 before any connection is attempted. Disabled servers are exempt from these filesystem checks.
 
 ## Validation
 

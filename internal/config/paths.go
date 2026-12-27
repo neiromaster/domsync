@@ -90,15 +90,19 @@ func (paths localPaths) check(name, field string, use pathUse) (localPath, error
 		resolved = name
 	}
 	candidate := localPath{resolved, field, info, writable}
+	return candidate, paths.checkOverlap(name, candidate)
+}
+
+func (paths localPaths) checkOverlap(name string, candidate localPath) error {
 	for _, prev := range paths {
 		if !prev.writable && !candidate.writable {
 			continue
 		}
 		if prev.overlaps(candidate) {
-			return localPath{}, fmt.Errorf("%s %q conflicts with %s", field, name, prev.field)
+			return fmt.Errorf("%s %q conflicts with %s", candidate.field, name, prev.field)
 		}
 	}
-	return candidate, nil
+	return nil
 }
 
 func samePath(a, b string) bool {
@@ -188,7 +192,16 @@ func (c *Config) validatePaths(retry bool) error {
 			return err
 		}
 		for j, p := range s.Files {
-			if err := add(p.Source, fmt.Sprintf("%s.files[%d].source", label, j), sourceUse); err != nil {
+			field := fmt.Sprintf("%s.files[%d].source", label, j)
+			if sourceUse == writePath {
+				entry := localPath{p.SourceIdentity.Destination(), field, p.SourceIdentity.FileInfo(), true}
+				if err := c.paths.checkOverlap(p.Source, entry); err != nil {
+					return err
+				}
+				c.paths = append(c.paths, entry)
+				continue
+			}
+			if err := add(p.Source, field, sourceUse); err != nil {
 				return err
 			}
 		}

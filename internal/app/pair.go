@@ -25,7 +25,7 @@ func syncPair(ctx context.Context, runner Runner, pair config.Pair, dryRun, stri
 		return result, withCode(code, err)
 	}
 
-	localBytes, err := readLocal(pair.Source)
+	localBytes, err := pair.SourceIdentity.Read(maxLocalSize)
 	if err != nil {
 		return fail(1, err)
 	}
@@ -121,7 +121,15 @@ func (c pairChange) apply(ctx context.Context, runner Runner, pair config.Pair, 
 	if !sameSnapshot(c.beforeRemote, remote) {
 		return withCode(3, fmt.Errorf("%s changed during sync", pair.Target))
 	}
-	if err := checkLocal(pair.Source, c.beforeLocal); err != nil {
+	var staged *stagedLocal
+	if result.Local.Changed {
+		staged, err = stageLocal(pair.SourceIdentity, c.local)
+		if err != nil {
+			return withCode(1, err)
+		}
+		defer staged.cleanup()
+	}
+	if err := checkLocal(pair, c.beforeLocal); err != nil {
 		return withCode(1, err)
 	}
 	if result.Router.Changed {
@@ -138,8 +146,13 @@ func (c pairChange) apply(ctx context.Context, runner Runner, pair config.Pair, 
 		}
 		result.Router.Written = true
 	}
-	if result.Local.Changed {
-		if err := replaceLocal(pair.Source, c.local, c.beforeLocal); err != nil {
+	if staged != nil {
+		if result.Router.Written {
+			if err := checkLocal(pair, c.beforeLocal); err != nil {
+				return withCode(1, err)
+			}
+		}
+		if err := staged.commit(); err != nil {
 			return withCode(1, err)
 		}
 		result.Local.Written = true
@@ -147,15 +160,15 @@ func (c pairChange) apply(ctx context.Context, runner Runner, pair config.Pair, 
 	return nil
 }
 
-func checkLocal(path string, expected []byte) error {
-	now, err := readLocal(path)
+func checkLocal(pair config.Pair, expected []byte) error {
+	now, err := pair.SourceIdentity.Read(maxLocalSize)
 	if err != nil {
 		return err
 	}
 	if !sameSnapshot(expected, now) {
-		return fmt.Errorf("%s changed during sync", path)
+		return fmt.Errorf("%s changed during sync", pair.Source)
 	}
-	return nil
+	return pair.SourceIdentity.Check()
 }
 
 func remoteConflicts(ctx context.Context, r Runner, pairs []config.Pair) map[string]error {

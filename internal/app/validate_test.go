@@ -122,6 +122,28 @@ func TestValidateSkipsDisabledServer(t *testing.T) {
 	}
 }
 
+func TestMissingSourceParent(t *testing.T) {
+	cfg, _ := setup(t, "", "")
+	rewriteTestSource(t, cfg, "absent/domains.txt")
+	t.Run("validate", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := runValidate(CLI{Config: cfg}, &stdout, &stderr); code != 1 {
+			t.Fatalf("exit = %d, want 1; stdout = %q; stderr = %q", code, &stdout, &stderr)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		dryRun bool
+	}{{"preview", true}, {"sync", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg, DryRun: tc.dryRun}, dialNever(t))
+			if ExitCode(err) != 1 {
+				t.Fatalf("exit = %d, want 1; err = %v", ExitCode(err), err)
+			}
+		})
+	}
+}
+
 func TestValidateTreatsAbsentSourceAsEmpty(t *testing.T) {
 	cfgPath, _ := setupServer(t, "router", []pairSpec{
 		{source: "missing.txt", local: "", target: "/etc/missing.txt"},

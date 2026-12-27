@@ -16,6 +16,8 @@ import (
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/neiromaster/domsync/internal/localfile"
 )
 
 const (
@@ -47,12 +49,13 @@ type Server struct {
 }
 
 type Pair struct {
-	Source       string `yaml:"source"`
-	Target       string `yaml:"target"`
-	OtherSection string `yaml:"other_section"`
-	Mode         string `yaml:"mode"`
-	Backup       *bool  `yaml:"backup"`
-	BackupSuffix string `yaml:"backup_suffix"`
+	Source         string             `yaml:"source"`
+	Target         string             `yaml:"target"`
+	OtherSection   string             `yaml:"other_section"`
+	Mode           string             `yaml:"mode"`
+	Backup         *bool              `yaml:"backup"`
+	BackupSuffix   string             `yaml:"backup_suffix"`
+	SourceIdentity localfile.Identity `yaml:"-"`
 }
 
 type PostWrite struct {
@@ -479,9 +482,12 @@ func (c *Config) validateFilesystem() error {
 			return err
 		}
 		for j := range server.Files {
-			if err := requireRegularFileOrAbsent(fmt.Sprintf("%s.files[%d].source", label, j), server.Files[j].Source); err != nil {
-				return err
+			pair := &server.Files[j]
+			id, err := localfile.Inspect(pair.Source)
+			if err != nil {
+				return fmt.Errorf("%s.files[%d].source %q: %w", label, j, pair.Source, err)
 			}
+			pair.SourceIdentity = id
 		}
 	}
 	return nil
@@ -508,20 +514,6 @@ func validServerName(name string) bool {
 
 func requireRegularFile(key, name string) error {
 	info, err := os.Stat(name)
-	if err != nil {
-		return fmt.Errorf("%s %q: %w", key, name, err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s %q is not a regular file", key, name)
-	}
-	return nil
-}
-
-func requireRegularFileOrAbsent(key, name string) error {
-	info, err := os.Stat(name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
 	if err != nil {
 		return fmt.Errorf("%s %q: %w", key, name, err)
 	}

@@ -2,11 +2,7 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
-	"io/fs"
-	"os"
 	"strings"
 	"time"
 
@@ -202,25 +198,6 @@ func checkForUpdate(ctx context.Context, opts SyncOptions, cfg *config.Config, r
 			Available: true,
 		}
 	}
-}
-
-func readLocal(path string) ([]byte, error) {
-	file, err := os.Open(path) //nolint:gosec // path is the user-configured domain list location
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer func() { _ = file.Close() }()
-	data, err := io.ReadAll(io.LimitReader(file, maxLocalSize+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > maxLocalSize {
-		return nil, fmt.Errorf("%s: larger than %d bytes", path, maxLocalSize)
-	}
-	return data, nil
 }
 
 func reportMoves(moves []domainlist.Move) []report.Move {

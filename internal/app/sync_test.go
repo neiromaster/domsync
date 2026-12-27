@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/neiromaster/domsync/internal/config"
+	"github.com/neiromaster/domsync/internal/localfile"
 	"github.com/neiromaster/domsync/internal/report"
 	"github.com/neiromaster/domsync/internal/sshclient"
 )
@@ -822,6 +823,11 @@ func BenchmarkSyncPairMatched(b *testing.B) {
 	if err := os.WriteFile(pair.Source, data, 0o600); err != nil {
 		b.Fatal(err)
 	}
+	id, err := localfile.Inspect(pair.Source)
+	if err != nil {
+		b.Fatal(err)
+	}
+	pair.SourceIdentity = id
 	runner := &fakeRunner{files: map[string][]byte{pair.Target: data}}
 	b.ReportAllocs()
 	for b.Loop() {

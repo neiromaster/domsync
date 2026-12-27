@@ -93,7 +93,7 @@ func validateServerResult(server config.Server) validateServer {
 
 func validatePairResult(pair config.Pair) validateFile {
 	result := validateFile{Source: pair.Source, OK: true}
-	data, err := readLocal(pair.Source)
+	data, err := pair.SourceIdentity.Read(maxLocalSize)
 	if err != nil {
 		return result.failed(err)
 	}
