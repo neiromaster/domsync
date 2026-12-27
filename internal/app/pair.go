@@ -99,6 +99,9 @@ type pairChange struct {
 }
 
 func readRemote(ctx context.Context, r Runner, path string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	data, err := r.ReadFile(ctx, path)
 	if errors.Is(err, sshclient.ErrNotExist) {
 		return nil, nil
@@ -133,6 +136,9 @@ func (c pairChange) apply(ctx context.Context, runner Runner, pair config.Pair, 
 		return withCode(1, err)
 	}
 	if result.Router.Changed {
+		if err := ctx.Err(); err != nil {
+			return withCode(3, err)
+		}
 		written, err := runner.WriteFileAtomic(ctx, pair.Target, c.remote, sshclient.WriteOptions{
 			Expected:     c.beforeRemote,
 			Mode:         pair.FileMode(),
@@ -151,6 +157,9 @@ func (c pairChange) apply(ctx context.Context, runner Runner, pair config.Pair, 
 			if err := checkLocal(pair, c.beforeLocal); err != nil {
 				return withCode(1, err)
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return withCode(3, err)
 		}
 		if err := staged.commit(); err != nil {
 			return withCode(1, err)
@@ -171,33 +180,47 @@ func checkLocal(pair config.Pair, expected []byte) error {
 	return pair.SourceIdentity.Check()
 }
 
-func remoteConflicts(ctx context.Context, r Runner, pairs []config.Pair) map[string]error {
-	if len(pairs) == 1 && !pairs[0].BackupEnabled() {
-		return nil
-	}
-	conflicts := make(map[string]error)
+type remotePathCheck struct {
+	conflicts         map[string]error
+	unresolved        error
+	interruptedTarget string
+}
+
+func remoteConflicts(ctx context.Context, r Runner, pairs []config.Pair) remotePathCheck {
+	check := remotePathCheck{conflicts: make(map[string]error)}
 	seen := make(map[string]string)
 	for _, pair := range pairs {
 		paths := []string{pair.Target}
 		if pair.BackupEnabled() {
 			paths = append(paths, pair.Target+pair.BackupSuffix)
 		}
-		for _, path := range paths {
-			real, err := r.ResolvePath(ctx, path, path != pair.Target)
+		for i, path := range paths {
+			if err := ctx.Err(); err != nil {
+				check.unresolved = err
+				return check
+			}
+			real, err := r.ResolvePath(ctx, path, i > 0)
 			if err != nil {
-				conflicts[pair.Target] = err
+				check.conflicts[pair.Target] = err
+				if check.unresolved == nil {
+					check.unresolved = fmt.Errorf("resolve remote path %q: %w", path, err)
+				}
+				if sshclient.IsTransportFailure(err) {
+					check.interruptedTarget = pair.Target
+					return check
+				}
 				continue
 			}
 			if prev, ok := seen[real]; ok {
 				if prev == pair.Target {
-					conflicts[pair.Target] = fmt.Errorf("target %q and its backup share remote path %q", pair.Target, real)
+					check.conflicts[pair.Target] = fmt.Errorf("target %q and its backup share remote path %q", pair.Target, real)
 					continue
 				}
 				conflict := fmt.Errorf("targets %q and %q share remote path %q", prev, pair.Target, real)
-				conflicts[prev], conflicts[pair.Target] = conflict, conflict
+				check.conflicts[prev], check.conflicts[pair.Target] = conflict, conflict
 			}
 			seen[real] = pair.Target
 		}
 	}
-	return conflicts
+	return check
 }

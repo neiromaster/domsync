@@ -163,6 +163,131 @@ func TestRunTimeout(t *testing.T) {
 	}
 }
 
+func TestDialCancellationInterruptsHandshake(t *testing.T) {
+	env := sshtest.Start(t)
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		var banner [1]byte
+		if _, err := conn.Read(banner[:]); err == nil {
+			cancel()
+			<-t.Context().Done()
+		}
+	}()
+
+	client, err := Dial(ctx, Options{
+		Host: env.Host, Port: listener.Addr().(*net.TCPAddr).Port, User: "u",
+		KeyPath: env.KeyPath, KnownHosts: env.KnownHostsPath, Timeout: time.Second,
+	})
+	if client != nil {
+		_ = client.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context cancellation during the handshake", err)
+	}
+}
+
+type stallingAgent struct {
+	agent.Agent
+	operation string
+	cancel    context.CancelFunc
+	release   <-chan struct{}
+}
+
+func (a stallingAgent) List() ([]*agent.Key, error) {
+	a.stall("list")
+	return a.Agent.List()
+}
+
+func (a stallingAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	a.stall("sign")
+	return a.Agent.Sign(key, data)
+}
+
+func (a stallingAgent) stall(operation string) {
+	if a.operation == operation {
+		a.cancel()
+		<-a.release
+	}
+}
+
+func TestDialCancellationInterruptsAgent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix sockets")
+	}
+	env := sshtest.Start(t)
+	key, err := os.ReadFile(env.KeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey, err := ssh.ParseRawPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, operation := range []string{"list", "sign"} {
+		t.Run(operation, func(t *testing.T) {
+			dir, err := os.MkdirTemp("/tmp", "domsync-agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			socket := filepath.Join(dir, "agent.sock")
+			listener, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = listener.Close() }()
+			t.Setenv("SSH_AUTH_SOCK", socket)
+			keyring := agent.NewKeyring()
+			if err := keyring.Add(agent.AddedKey{PrivateKey: privateKey}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			release := make(chan struct{})
+			defer close(release)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_ = agent.ServeAgent(stallingAgent{keyring, operation, cancel, release}, conn)
+			}()
+
+			start := time.Now()
+			client, err := Dial(ctx, Options{Host: env.Host, Port: env.Port, User: "u", KnownHosts: env.KnownHostsPath, Timeout: 2 * time.Second})
+			if client != nil {
+				_ = client.Close()
+			}
+			if elapsed := time.Since(start); elapsed >= time.Second || !errors.Is(err, context.Canceled) {
+				t.Fatalf("elapsed=%v, error=%v, want prompt cancellation during agent %s", elapsed, err, operation)
+			}
+		})
+	}
+}
+
+func TestClosedClientReportsClosedTransport(t *testing.T) {
+	c := dial(t)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Run(t.Context(), "true", 0); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("error = %v, want closed transport", err)
+	}
+}
+
 func TestUnknownHostKeyRejected(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test SSH server executes sh")

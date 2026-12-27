@@ -30,10 +30,12 @@ func writeServer(w io.Writer, server ServerResult, dryRun bool) {
 		return
 	}
 	if server.Error != nil {
-		fmt.Fprintf(w, "%s: ошибка: %s (пропущено пар: %d)\n", server.Name, server.Error.Message, server.SkippedPairs)
-		return
-	}
-	if server.Host != "" {
+		if server.SkippedPairs > 0 {
+			fmt.Fprintf(w, "%s: ошибка: %s (пропущено пар: %d)\n", server.Name, server.Error.Message, server.SkippedPairs)
+		} else {
+			fmt.Fprintf(w, "%s: ошибка: %s\n", server.Name, server.Error.Message)
+		}
+	} else if server.Host != "" {
 		fmt.Fprintf(w, "%s (%s)\n", server.Name, server.Host)
 	} else {
 		fmt.Fprintln(w, server.Name)
@@ -73,6 +75,8 @@ func writeFileResult(w io.Writer, file FileResult, dryRun bool) {
 
 func writeCommand(w io.Writer, command Command) {
 	switch {
+	case command.Skipped && command.Error != "":
+		fmt.Fprintf(w, "  команда: %s — пропущена: %s\n", command.Command, command.Error)
 	case command.Skipped:
 		fmt.Fprintf(w, "  команда: %s — будет выполнена (dry-run)\n", command.Command)
 	case command.Error != "":

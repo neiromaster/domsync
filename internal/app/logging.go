@@ -54,7 +54,11 @@ type deltaCounts struct {
 func sumDeltas(rep *report.Report) deltaCounts {
 	var counts deltaCounts
 	for _, server := range rep.Servers {
-		counts.commands += len(server.Commands)
+		for _, command := range server.Commands {
+			if !command.Skipped {
+				counts.commands++
+			}
+		}
 		for _, file := range server.Files {
 			if file.Router != nil && file.Router.Written {
 				counts.routerAdded += len(file.Router.Added)

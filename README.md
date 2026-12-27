@@ -167,7 +167,9 @@ A missing local file is treated as an empty list if its parent directory already
 
 Concurrent runs are refused. A run holds an exclusive lock on a hidden `.<name>.lock` file next to the config, where `<name>` is the config file name without its extension, from the moment the configuration is loaded until every write and post-write command has finished, so a cron job and a manual run cannot interleave their reads and writes. For `domsync.yaml` that file is `.domsync.lock`; two configs with different file names get different locks and can run at the same time. On Windows the file is also marked with the hidden attribute, since a leading dot alone does not hide it there. The lock file stays on disk after the run; the lock itself is released by the operating system when the process exits, including after a crash.
 
-Each local list, provider and rendered snapshot is limited to 10 MiB. The same limit applies separately to stdout and stderr of each SSH command. Commands that exceed the limit fail. A timeout includes channel setup and closes the SSH connection to that server. Later servers still run.
+Each local list, provider and rendered snapshot is limited to 10 MiB. The same limit applies separately to stdout and stderr of each SSH command. Commands that exceed the limit fail. A timeout includes channel setup and closes the SSH connection.
+
+If the connection drops during file sync, domsync can reconnect once per server entry for remaining pairs or pending post-write commands. It rechecks all shared remote targets and backups on the new connection. If it cannot reconnect or resolve every path, it stops work on that server; unrelated servers still run unless the sync is canceled. An interrupted upload may already have changed the provider: domsync reports it as unverified, does not replay it, and leaves confirmed writes in place. A failed post-write command is never replayed automatically.
 
 Before writing, domsync rechecks both files. It checks the provider again after upload and the local file just before replacement. If an edit is detected, that pair stops. A completed provider write stays in place if a later local write fails. The checks cannot exclude changes between the last check and rename. Avoid simultaneous edits by other tools.
 
@@ -201,7 +203,7 @@ Server keys:
 | `known_hosts` | path | `~/.ssh/known_hosts` | Must already exist and be a regular file. |
 | `post_write.run` | string | `on_change` | When to run `post_write.commands`: `on_change`, `always` or `never`. |
 | `post_write.timeout` | duration string | `120s` | Timeout for each command. See the note below. |
-| `post_write.commands` | list of strings | empty | Commands run sequentially over the existing SSH connection, after the server's pairs. |
+| `post_write.commands` | list of strings | empty | Commands run sequentially after the server's pairs, using the active SSH connection. |
 | `files` | list | required | One or more pairs; at least one entry, even when the server is disabled. |
 
 File (pair) keys:
@@ -225,7 +227,7 @@ The `post_write.run` setting accepts these values.
 - `always` - run them after every non-dry-run sync of the server, including a run with no changes and a run in which a pair failed.
 - `never` - never run them.
 
-`--dry-run` never runs commands, and a server whose connection failed runs none. A command failure is recorded and does not undo any write; the sequence stops at the first failing command.
+`--dry-run` never runs commands, and a server whose connection failed runs none. If reconnecting or rechecking remote paths blocks the command sequence, domsync reports the first pending command as skipped with the reason. A command failure is recorded and does not undo any write; the sequence stops at the first failing command.
 
 An ordinary `on_change` run skips commands once the files match. To resume after a command failure, first check whether that command already took effect. For example, if the second command failed on `router`, preview the remaining commands and run them when safe.
 

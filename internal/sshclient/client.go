@@ -24,6 +24,13 @@ var (
 	ErrPassphraseNeeded = errors.New("ssh key is encrypted")
 )
 
+// IsTransportFailure reports errors for which the SSH connection should not be reused.
+func IsTransportFailure(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.As(err, new(*net.OpError)) || errors.As(err, new(*ssh.ExitMissingError))
+}
+
 const (
 	MaxFileSize        = 10 << 20
 	defaultDialTimeout = 10 * time.Second
@@ -88,7 +95,17 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		closeConn(agentConn)
 		return nil, fmt.Errorf("dial %s: %w", addr, err)
 	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		closeConn(agentConn)
+	})
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	stop()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = conn.Close()
+		closeConn(agentConn)
+		return nil, ctxErr
+	}
 	if err != nil {
 		_ = conn.Close()
 		closeConn(agentConn)
@@ -135,10 +152,16 @@ func authMethods(ctx context.Context, opts Options) ([]ssh.AuthMethod, net.Conn,
 		} else {
 			agentConn = conn
 			_ = conn.SetDeadline(time.Now().Add(timeout))
+			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 			signers, err := agent.NewClient(conn).Signers()
+			stop()
 			agentErr = err
 			keys = append(keys, signers...)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		closeConn(agentConn)
+		return nil, nil, err
 	}
 	if len(keys) == 0 {
 		closeConn(agentConn)
@@ -278,6 +301,11 @@ func (c *Client) runWithStdin(ctx context.Context, command string, stdin io.Read
 	}
 	if err := ctx.Err(); err != nil {
 		return CommandResult{}, err
+	}
+	select {
+	case <-c.done:
+		return CommandResult{}, net.ErrClosed
+	default:
 	}
 	// SSH has no per-channel deadlines. Closing the transport also interrupts
 	// channel creation and the exec acknowledgement before Wait starts.
