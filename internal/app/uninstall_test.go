@@ -340,6 +340,42 @@ servers:
 	}
 }
 
+func TestRunUninstallKeepsCacheWhenDefaultConfigIsUnavailable(t *testing.T) {
+	for _, kind := range []string{"loop", "dangling", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			env := newUninstallEnv(t, update.InstallStandalone, "darwin")
+			t.Chdir(t.TempDir())
+			const name = "domsync.yaml"
+			if kind == "directory" {
+				if err := os.Mkdir(name, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				target := name
+				if kind == "dangling" {
+					target = "missing.yaml"
+				}
+				if err := os.Symlink(target, name); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			}
+			cached := filepath.Join(env.cache, "update.json")
+			before := mustRead(t, cached)
+			for _, dryRun := range []bool{true, false} {
+				var out, stderr bytes.Buffer
+				cli := CLI{DryRun: dryRun, JSON: true, Uninstall: &UninstallCmd{Yes: true}}
+				if code := env.runUninstall(t.Context(), cli, strings.NewReader(""), &out, &stderr); code != 0 {
+					t.Fatalf("dry run %v: code=%d err=%q", dryRun, code, stderr.String())
+				}
+				assertUninstallRemoved(t, &out, env.binary)
+				if !bytes.Equal(mustRead(t, cached), before) || env.exists(env.binary) != dryRun {
+					t.Fatalf("unexpected uninstall result for dry run %v", dryRun)
+				}
+			}
+		})
+	}
+}
+
 func TestRunUninstallSkipsSymlinkedCache(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

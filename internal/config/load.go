@@ -26,10 +26,13 @@ func Discover(explicit string) (string, error) {
 		return filepath.Abs(fromEnv)
 	}
 	const localName = "domsync.yaml"
-	if info, err := os.Stat(localName); err == nil && !info.IsDir() {
-		return filepath.Abs(localName)
+	if _, err := os.Lstat(localName); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", errConfigNotFound
+		}
+		return "", err
 	}
-	return "", errConfigNotFound
+	return filepath.Abs(localName)
 }
 
 type validationMode uint8
