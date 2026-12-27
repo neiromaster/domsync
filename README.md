@@ -46,7 +46,7 @@ Install script (macOS and Linux):
 curl -fsSL https://github.com/neiromaster/domsync/releases/latest/download/install.sh | sh
 ```
 
-The script downloads the release archive and `checksums.txt`, verifies the SHA-256 checksum, and installs to `$DOMSYNC_INSTALL_DIR` (default `$HOME/.local/bin`). Set `DOMSYNC_VERSION` (for example `1.2.3` or `v1.2.3`) to pin a release instead of the latest one. It never uses `sudo`; if the destination is not writable it prints instructions instead. If `cosign` is installed it also verifies the Sigstore bundle, otherwise it prints the manual verification commands.
+The script downloads the release archive and `checksums.txt`, verifies the SHA-256 checksum, and installs to `$DOMSYNC_INSTALL_DIR` (default `$HOME/.local/bin`). Set `DOMSYNC_VERSION` (for example `1.2.3` or `v1.2.3`) to pin a release instead of the latest one. It never uses `sudo`; if the destination is not writable it prints instructions instead. With `cosign` on PATH, the script requires a valid Sigstore signature on `checksums.txt` before installing. Without `cosign`, the script checks only the SHA-256 checksum and prints commands for manual signature verification.
 
 ## Quick start
 
@@ -307,7 +307,7 @@ So update those installs with `brew upgrade --cask domsync` or `npm i -g @domsyn
 
 ## Uninstall
 
-`domsync uninstall` removes what the installation created: the binary and the cache directory (`os.UserCacheDir()/domsync`, which holds the update cache). It never touches your config, domain lists or log file.
+`domsync uninstall` removes the binary and the update cache file (`os.UserCacheDir()/domsync/update.json`). It removes the cache directory only if it is empty, does not follow a symlink at that directory, and leaves other files there alone.
 
 ```sh
 domsync uninstall             # asks: Удалить domsync и созданные им файлы? [y/N]
@@ -317,11 +317,11 @@ domsync --dry-run uninstall   # print what would be removed and change nothing
 
 Enter, or anything other than `y`, `yes`, `д` or `да`, cancels and exits with code 4. Without a terminal the question cannot be asked, so `--yes` is required.
 
-The install method is detected the same way as for updates. Homebrew and npm installs are removed through the package manager: domsync runs `brew uninstall --cask --zap domsync` or `npm uninstall -g @domsync/domsync` itself and then removes the cache directory. The cask declares a `zap` stanza for that directory, so `brew uninstall --cask --zap domsync` is just as complete without this command. Before removing a managed install, domsync checks the resolved binary against `brew --caskroom domsync` or `npm root -g`. A local npm install, an unavailable manager or an unrecognized layout stops automatic removal with code 4 and leaves the cache intact. For a confirmed global npm install on Windows the running package cannot delete itself. The command removes the cache, prints the manual command and exits 4.
+The install method is detected the same way as for updates. For a managed install, domsync first checks that the package manager owns the resolved binary using `brew --caskroom domsync` or `npm root -g`. If it cannot confirm ownership (for example, for a local npm install or an unavailable manager), it exits with code 4 and leaves the cache intact. It then runs `brew uninstall --cask domsync` or `npm uninstall -g @domsync/domsync` and cleans up the update cache. Running either package-manager command directly leaves the update cache in place. On Windows, a running global npm install cannot remove itself: domsync attempts cache cleanup, prints the manual uninstall command, and exits with code 4.
 
 The empty hidden `.<name>.lock` beside a config (`.domsync.lock` for `domsync.yaml`) is a run lock, not an install artifact; it goes away with the config.
 
-With `--json` the output is the usual envelope, with `removed` listing the paths and `dry_run` set for `--dry-run`.
+In a successful `--json` report, `removed` lists the paths actually removed (or the paths that would be removed when `dry_run` is set).
 
 ## Output
 
