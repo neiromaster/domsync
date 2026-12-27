@@ -2,6 +2,7 @@ package domainlist
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -214,11 +215,11 @@ func TestGoldenBasic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remote, err := ParseRemote(read("remote.txt"), "remote.txt")
+	prepared, err := lf.Prepare()
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := BuildPlan(Input{Local: lf, Remote: remote, OtherSection: "other"})
+	plan, err := prepared.BuildPlan(read("remote.txt"), "remote.txt", "other")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,5 +298,61 @@ func TestPlanRoundTrip(t *testing.T) {
 	}
 	if got := reparsed.Sections[0].Entries; !reflect.DeepEqual(got, []string{"+.a.com"}) {
 		t.Fatalf("entries = %v", got)
+	}
+}
+
+func BenchmarkParseAndPlan(b *testing.B) {
+	workloads := []struct {
+		name         string
+		count        int
+		remoteOffset int
+		deletions    int
+		sectioned    bool
+	}{
+		{name: "matched-10k", count: 10000},
+		{name: "matched-100k", count: 100000},
+		{name: "disjoint-10k", count: 10000, remoteOffset: 10000},
+		{name: "partial-10k", count: 10000, remoteOffset: 5000},
+		{name: "sectioned-10k", count: 10000, remoteOffset: 5000, sectioned: true},
+		{name: "delete-10k", count: 10000, deletions: 10000},
+	}
+	for _, workload := range workloads {
+		b.Run(workload.name, func(b *testing.B) {
+			var local, remote strings.Builder
+			for i := range workload.count {
+				if workload.sectioned && i%1000 == 0 {
+					fmt.Fprintf(&local, "[section-%d]\n# section comment\n", i/1000)
+				}
+				fmt.Fprintf(&local, "host%06d.example\n", i)
+				fmt.Fprintf(&remote, "host%06d.example\n", i+workload.remoteOffset)
+			}
+			for i := range workload.deletions {
+				fmt.Fprintf(&local, "-delete%06d.example\n", i)
+				fmt.Fprintf(&remote, "delete%06d.example\n", i)
+			}
+			localData, remoteData := []byte(local.String()), []byte(remote.String())
+
+			b.ReportAllocs()
+			for b.Loop() {
+				localFile, err := ParseLocal(localData, "local.txt")
+				if err != nil {
+					b.Fatal(err)
+				}
+				prepared, err := localFile.Prepare()
+				if err != nil {
+					b.Fatal(err)
+				}
+				plan, err := prepared.BuildPlan(remoteData, "remote.txt", "other")
+				if err != nil {
+					b.Fatal(err)
+				}
+				if got := plan.Count(); got != workload.count+workload.remoteOffset {
+					b.Fatalf("plan count = %d, want %d", got, workload.count+workload.remoteOffset)
+				}
+				if len(plan.RouterRemoved) != workload.deletions || len(plan.LocalRemoved) != workload.deletions {
+					b.Fatalf("removal counts (router, local) = (%d, %d), want %d each", len(plan.RouterRemoved), len(plan.LocalRemoved), workload.deletions)
+				}
+			}
+		})
 	}
 }

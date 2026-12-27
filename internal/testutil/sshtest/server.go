@@ -7,12 +7,14 @@ import (
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,10 +28,17 @@ type Env struct {
 	KeyPath        string
 	KnownHostsPath string
 	Port           int
+	execCount      *atomic.Int64
 }
 
+func (e *Env) ExecCount() int64 { return e.execCount.Load() }
+
+type execHook func(command string, stdout io.Writer, disconnect func()) string
+
 type server struct {
+	execHook   execHook
 	startDelay time.Duration
+	execCount  atomic.Int64
 	openDelay  time.Duration
 	listener   net.Listener
 	mu         sync.Mutex
@@ -40,7 +49,17 @@ type server struct {
 
 func Start(t *testing.T) *Env { t.Helper(); return StartWithDelay(t, 0, 0) }
 
-func StartWithDelay(t *testing.T, openDelay, startDelay time.Duration) *Env {
+func StartWithDelay(t testing.TB, openDelay, startDelay time.Duration) *Env {
+	t.Helper()
+	return start(t, openDelay, startDelay, nil)
+}
+
+func StartWithExecHook(t testing.TB, hook func(command string, stdout io.Writer, disconnect func()) string) *Env {
+	t.Helper()
+	return start(t, 0, 0, hook)
+}
+
+func start(t testing.TB, openDelay, startDelay time.Duration, hook execHook) *Env {
 	t.Helper()
 	_, hostKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -93,7 +112,7 @@ func StartWithDelay(t *testing.T, openDelay, startDelay time.Duration) *Env {
 	}
 	config.AddHostKey(hostSigner)
 
-	srv := &server{startDelay: startDelay, openDelay: openDelay, listener: listener, conns: make(map[net.Conn]struct{})}
+	srv := &server{execHook: hook, startDelay: startDelay, openDelay: openDelay, listener: listener, conns: make(map[net.Conn]struct{})}
 	srv.wg.Add(1)
 	go srv.accept(config)
 	t.Cleanup(srv.stop)
@@ -104,6 +123,7 @@ func StartWithDelay(t *testing.T, openDelay, startDelay time.Duration) *Env {
 		KeyPath:        keyPath,
 		KnownHostsPath: knownHostsPath,
 		Port:           port,
+		execCount:      &srv.execCount,
 	}
 }
 
@@ -167,11 +187,11 @@ func (s *server) serve(conn net.Conn, config *ssh.ServerConfig) {
 			continue
 		}
 		s.wg.Add(1)
-		go s.handleSession(channel, requests)
+		go s.handleSession(channel, requests, func() { _ = conn.Close() })
 	}
 }
 
-func (s *server) handleSession(channel ssh.Channel, requests <-chan *ssh.Request) {
+func (s *server) handleSession(channel ssh.Channel, requests <-chan *ssh.Request, disconnect func()) {
 	defer s.wg.Done()
 	defer func() { _ = channel.Close() }()
 	for request := range requests {
@@ -190,7 +210,12 @@ func (s *server) handleSession(channel ssh.Channel, requests <-chan *ssh.Request
 		if err := request.Reply(true, nil); err != nil {
 			return
 		}
-		status := runCommand(channel, payload.Command, requests)
+		s.execCount.Add(1)
+		command := payload.Command
+		if s.execHook != nil {
+			command = s.execHook(command, channel, disconnect)
+		}
+		status := runCommand(channel, command, requests)
 		exit := struct {
 			Status uint32
 		}{Status: uint32(status)} //nolint:gosec // status is 0-255 by the exec exit-status contract

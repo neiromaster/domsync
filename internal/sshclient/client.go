@@ -24,6 +24,13 @@ var (
 	ErrPassphraseNeeded = errors.New("ssh key is encrypted")
 )
 
+// IsTransportFailure reports errors for which the SSH connection should not be reused.
+func IsTransportFailure(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.As(err, new(*net.OpError)) || errors.As(err, new(*ssh.ExitMissingError))
+}
+
 const (
 	MaxFileSize        = 10 << 20
 	defaultDialTimeout = 10 * time.Second
@@ -88,7 +95,17 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		closeConn(agentConn)
 		return nil, fmt.Errorf("dial %s: %w", addr, err)
 	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		closeConn(agentConn)
+	})
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	stop()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = conn.Close()
+		closeConn(agentConn)
+		return nil, ctxErr
+	}
 	if err != nil {
 		_ = conn.Close()
 		closeConn(agentConn)
@@ -135,10 +152,16 @@ func authMethods(ctx context.Context, opts Options) ([]ssh.AuthMethod, net.Conn,
 		} else {
 			agentConn = conn
 			_ = conn.SetDeadline(time.Now().Add(timeout))
+			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 			signers, err := agent.NewClient(conn).Signers()
+			stop()
 			agentErr = err
 			keys = append(keys, signers...)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		closeConn(agentConn)
+		return nil, nil, err
 	}
 	if len(keys) == 0 {
 		closeConn(agentConn)
@@ -271,6 +294,10 @@ func (c *Client) Run(ctx context.Context, command string, timeout time.Duration)
 }
 
 func (c *Client) runWithStdin(ctx context.Context, command string, stdin io.Reader, timeout time.Duration) (CommandResult, error) {
+	return c.runSession(ctx, command, stdin, timeout, nil)
+}
+
+func (c *Client) runSession(ctx context.Context, command string, stdin io.Reader, timeout time.Duration, stdout *limitedOutput) (CommandResult, error) {
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -278,6 +305,11 @@ func (c *Client) runWithStdin(ctx context.Context, command string, stdin io.Read
 	}
 	if err := ctx.Err(); err != nil {
 		return CommandResult{}, err
+	}
+	select {
+	case <-c.done:
+		return CommandResult{}, net.ErrClosed
+	default:
 	}
 	// SSH has no per-channel deadlines. Closing the transport also interrupts
 	// channel creation and the exec acknowledgement before Wait starts.
@@ -291,13 +323,20 @@ func (c *Client) runWithStdin(ctx context.Context, command string, stdin io.Read
 		return CommandResult{}, fmt.Errorf("open session: %w", err)
 	}
 	defer func() { _ = session.Close() }()
-	var stdout, stderr limitedOutput
-	session.Stdout = &stdout
+	keepPartial := stdout != nil
+	if stdout == nil {
+		stdout = new(limitedOutput)
+	}
+	var stderr limitedOutput
+	session.Stdout = stdout
 	session.Stderr = &stderr
 	session.Stdin = stdin
 	err = session.Run(command)
-	if ctx.Err() != nil {
-		return CommandResult{}, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		if keepPartial && !stdout.overflow {
+			return CommandResult{Stdout: stdout.buf.String()}, err
+		}
+		return CommandResult{}, err
 	}
 	if stdout.overflow || stderr.overflow {
 		return CommandResult{}, fmt.Errorf("SSH output exceeds %d bytes", MaxFileSize)
@@ -317,6 +356,7 @@ func (c *Client) runWithStdin(ctx context.Context, command string, stdin io.Read
 type limitedOutput struct {
 	buf      bytes.Buffer
 	overflow bool
+	onWrite  func([]byte)
 }
 
 func (o *limitedOutput) Write(p []byte) (int, error) {
@@ -326,6 +366,9 @@ func (o *limitedOutput) Write(p []byte) (int, error) {
 		p = p[:remaining]
 	}
 	_, _ = o.buf.Write(p)
+	if o.onWrite != nil && !o.overflow {
+		o.onWrite(o.buf.Bytes())
+	}
 	return n, nil
 }
 
@@ -343,8 +386,129 @@ func (c *Client) ResolvePath(ctx context.Context, path string, backup bool) (str
 		return "", err
 	}
 	real := strings.TrimSuffix(result.Stdout, "\n")
-	if result.ExitCode != 0 || !strings.HasPrefix(real, "/") || strings.ContainsAny(real, "\r\n") {
-		return "", fmt.Errorf("cannot resolve remote path %q: %s", path, strings.TrimSpace(result.Stderr))
+	if result.ExitCode != 0 || !validResolvedPath(real) {
+		return "", pathResolutionError(path, result.Stderr)
 	}
 	return real, nil
+}
+
+type PathRequest struct {
+	Path   string
+	Backup bool
+}
+
+type PathResolution struct {
+	Real string
+	Err  error
+}
+
+func pathResolutionError(path, detail string) error {
+	return fmt.Errorf("cannot resolve remote path %q: %s", path, strings.TrimSpace(detail))
+}
+
+const (
+	maxResolveCommand = 32 << 10
+	maxResolveRecords = 64
+)
+
+// ResolvePaths returns one result per input. On a transport failure it returns
+// the confirmed prefix, leaving the first unfinished path for the caller to report.
+func (c *Client) ResolvePaths(ctx context.Context, paths []PathRequest) ([]PathResolution, error) {
+	return c.resolvePaths(ctx, paths, fileTimeout)
+}
+
+func (c *Client) resolvePaths(ctx context.Context, paths []PathRequest, pathTimeout time.Duration) ([]PathResolution, error) {
+	results := make([]PathResolution, 0, len(paths))
+	for len(paths) != 0 {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		command, count := resolveBatchCommand(paths)
+		if count == 0 {
+			results = append(results, PathResolution{Err: pathResolutionError(paths[0].Path, "invalid or oversized SSH batch path")})
+			paths = paths[1:]
+			continue
+		}
+		result, err := c.runPathBatch(ctx, command, paths[:count], pathTimeout)
+		interrupted := IsTransportFailure(err)
+		if err != nil && !interrupted {
+			return nil, err
+		}
+		if err == nil && result.ExitCode != 0 {
+			return nil, fmt.Errorf("resolve remote paths: exit %d: %s", result.ExitCode, strings.TrimSpace(result.Stderr))
+		}
+		resolved, parseErr := parsePathRecords(result.Stdout, paths[:count], interrupted)
+		if parseErr != nil {
+			if interrupted {
+				return results, errors.Join(err, parseErr)
+			}
+			return nil, parseErr
+		}
+		if interrupted {
+			// With no exit status, don't report the operation as fully completed.
+			return append(results, resolved[:min(len(resolved), count-1)]...), err
+		}
+		results = append(results, resolved...)
+		paths = paths[count:]
+	}
+	return results, nil
+}
+
+func (c *Client) runPathBatch(ctx context.Context, command string, paths []PathRequest, timeout time.Duration) (CommandResult, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	var mu sync.Mutex
+	deadline := time.Now().Add(timeout)
+	var timer *time.Timer
+	mu.Lock()
+	timer = time.AfterFunc(timeout, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		if remaining := time.Until(deadline); remaining > 0 {
+			timer.Reset(remaining)
+			return
+		}
+		cancel(context.DeadlineExceeded)
+	})
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		cancel(nil)
+		timer.Stop()
+	}()
+	stdout := &limitedOutput{onWrite: watchPathProgress(paths, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if now := time.Now(); now.Before(deadline) {
+			deadline = now.Add(timeout)
+		}
+	})}
+	result, err := c.runSession(ctx, command, nil, 0, stdout)
+	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		err = context.DeadlineExceeded
+	}
+	return result, err
+}
+
+func resolveBatchCommand(paths []PathRequest) (string, int) {
+	var command strings.Builder
+	command.WriteString(resolveBatchScript)
+	for i, path := range paths[:min(len(paths), maxResolveRecords)] {
+		resolver := "resolve"
+		if path.Backup {
+			resolver = "resolve_backup"
+		}
+		prefix := "resolve_record " + strconv.Itoa(i) + " " + resolver + " "
+		budget := maxResolveCommand - command.Len() - len(prefix) - 3
+		if len(path.Path) > budget || len(path.Path)+3*strings.Count(path.Path, "'") > budget || strings.ContainsRune(path.Path, 0) {
+			return command.String(), i
+		}
+		command.WriteString(prefix)
+		command.WriteString(shellQuote(path.Path))
+		command.WriteByte('\n')
+	}
+	return command.String(), min(len(paths), maxResolveRecords)
 }

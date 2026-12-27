@@ -52,7 +52,7 @@ func (d commands) runUpdateCheck(ctx context.Context, cli CLI, stdout, stderr io
 		return updateFailure(cli, stdout, stderr, "domsync: "+err.Error())
 	}
 	if cli.JSON {
-		return updateSuccessReport(cli, stdout, stderr, &report.UpdateInfo{
+		return updateSuccessReport(stdout, stderr, &report.UpdateInfo{
 			Current:   info.Current,
 			Latest:    info.Latest,
 			Available: info.Available,
@@ -88,7 +88,7 @@ func (d commands) runUpdateApply(ctx context.Context, cli CLI, execPath string, 
 		return updateFailure(cli, stdout, stderr, "domsync: "+err.Error())
 	}
 	if cli.JSON {
-		return updateSuccessReport(cli, stdout, stderr, &report.UpdateInfo{
+		return updateSuccessReport(stdout, stderr, &report.UpdateInfo{
 			Current:   tag,
 			Latest:    tag,
 			Available: false,
@@ -102,25 +102,15 @@ func (d commands) runUpdateApply(ctx context.Context, cli CLI, execPath string, 
 	return 0
 }
 
-func updateSuccessReport(cli CLI, stdout, stderr io.Writer, info *report.UpdateInfo) int {
+func updateSuccessReport(stdout, stderr io.Writer, info *report.UpdateInfo) int {
 	rep := &report.Report{
 		OK:       true,
 		Warnings: []string{},
 		Update:   info,
 	}
-	if err := report.JSON(stdout, rep); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	return 0
+	return writeJSONResult(stdout, stderr, rep)
 }
 
 func updateFailure(cli CLI, stdout, stderr io.Writer, message string) int {
-	fmt.Fprintln(stderr, message)
-	if cli.JSON {
-		if err := report.JSON(stdout, report.Failure(4, errors.New(message))); err != nil {
-			fmt.Fprintln(stderr, err)
-		}
-	}
-	return 4
+	return writeCommandFailure(cli, stdout, stderr, 4, message)
 }

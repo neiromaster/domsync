@@ -46,7 +46,7 @@ Install script (macOS and Linux):
 curl -fsSL https://github.com/neiromaster/domsync/releases/latest/download/install.sh | sh
 ```
 
-The script downloads the release archive and `checksums.txt`, verifies the SHA-256 checksum, and installs to `$DOMSYNC_INSTALL_DIR` (default `$HOME/.local/bin`). Set `DOMSYNC_VERSION` (for example `1.2.3` or `v1.2.3`) to pin a release instead of the latest one. It never uses `sudo`; if the destination is not writable it prints instructions instead. If `cosign` is installed it also verifies the Sigstore bundle, otherwise it prints the manual verification commands.
+The script downloads the release archive and `checksums.txt`, verifies the SHA-256 checksum, and installs to `$DOMSYNC_INSTALL_DIR` (default `$HOME/.local/bin`). Set `DOMSYNC_VERSION` (for example `1.2.3` or `v1.2.3`) to pin a release instead of the latest one. It never uses `sudo`; if the destination is not writable it prints instructions instead. With `cosign` on PATH, the script requires a valid Sigstore signature on `checksums.txt` before installing. Without `cosign`, the script checks only the SHA-256 checksum and prints commands for manual signature verification.
 
 ## Quick start
 
@@ -163,13 +163,15 @@ After a successful sync the `-` lines disappear from the local file: the domain 
 
 Within each section, patterns are sorted; section order is otherwise preserved; the `other_section` is last. The local file is rewritten as a snapshot of the merged state, comments included. When the local file has sections, the provider file contains `# [section]` headers followed by the same sorted patterns; a flat local file produces a flat provider file. Provider-only domains are added to `other_section`; if the local file already has that section it is reused, so a second one is never created.
 
-A missing local file is treated as an empty list, so the first run bootstraps the local snapshot from the provider file: every provider-only domain is adopted and written locally. An empty local file with an empty provider file is a no-op. A plan whose final list would be empty while the provider file is not is an error: domsync refuses to wipe the provider file.
+A missing local file is treated as an empty list if its parent directory already exists, so the first run bootstraps the local snapshot from the provider file: every provider-only domain is adopted and written locally. An empty local file with an empty provider file is a no-op. A plan whose final list would be empty while the provider file is not is an error: domsync refuses to wipe the provider file.
 
 Concurrent runs are refused. A run holds an exclusive lock on a hidden `.<name>.lock` file next to the config, where `<name>` is the config file name without its extension, from the moment the configuration is loaded until every write and post-write command has finished, so a cron job and a manual run cannot interleave their reads and writes. For `domsync.yaml` that file is `.domsync.lock`; two configs with different file names get different locks and can run at the same time. On Windows the file is also marked with the hidden attribute, since a leading dot alone does not hide it there. The lock file stays on disk after the run; the lock itself is released by the operating system when the process exits, including after a crash.
 
-Each local list, provider and rendered snapshot is limited to 10 MiB. The same limit applies separately to stdout and stderr of each SSH command. Commands that exceed the limit fail. A timeout includes channel setup and closes the SSH connection to that server. Later servers still run.
+Each local list, provider and rendered snapshot is limited to 10 MiB. The same limit applies separately to stdout and stderr of each SSH command. Commands that exceed the limit fail. A timeout includes channel setup and closes the SSH connection.
 
-Before writing, domsync rechecks both files. It checks the provider again after upload and the local file just before replacement. If an edit is detected, that pair stops. A completed provider write stays in place if a later local write fails. The checks cannot exclude changes between the last check and rename. Avoid simultaneous edits by other tools.
+If the connection drops during file sync, domsync can reconnect once per server entry for remaining pairs or pending post-write commands. It rechecks all shared remote targets and backups on the new connection. If it cannot reconnect or resolve every path, it stops work on that server; unrelated servers still run unless the sync is canceled. An interrupted upload may already have changed the provider: domsync reports it as unverified, does not replay it, and leaves confirmed writes in place. A failed post-write command is never replayed automatically.
+
+Before writing, domsync rechecks both files. It checks the provider again after upload and the local source and staged snapshot just before replacement. If an edit is detected, that pair stops. A completed provider write stays in place if a later local write fails. The checks cannot exclude changes between the last check and rename. Avoid simultaneous edits by other tools.
 
 ### Provider file validation
 
@@ -201,14 +203,14 @@ Server keys:
 | `known_hosts` | path | `~/.ssh/known_hosts` | Must already exist and be a regular file. |
 | `post_write.run` | string | `on_change` | When to run `post_write.commands`: `on_change`, `always` or `never`. |
 | `post_write.timeout` | duration string | `120s` | Timeout for each command. See the note below. |
-| `post_write.commands` | list of strings | empty | Commands run sequentially over the existing SSH connection, after the server's pairs. |
+| `post_write.commands` | list of strings | empty | Commands run sequentially after the server's pairs, using the active SSH connection. |
 | `files` | list | required | One or more pairs; at least one entry, even when the server is disabled. |
 
 File (pair) keys:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `source` | path | required in version 2 | Local domain list, resolved relative to the config file. A regular file or absent; absent means an empty list. Must be unique across the whole config. |
+| `source` | path | required in version 2 | Local domain list, resolved relative to the config file. A regular file or an absent filename in an existing directory; absence means an empty list. Must be unique across the whole config. |
 | `target` | string | required | Absolute path of the provider file on that server; a trailing `/` is rejected. Must be unique for the SSH host, port and user. |
 | `other_section` | string | `other` | Section that receives provider-only domains. |
 | `mode` | string | `0644` | Octal permissions for the written provider file, between `0001` and `0777`. Quote it in YAML. |
@@ -225,7 +227,7 @@ The `post_write.run` setting accepts these values.
 - `always` - run them after every non-dry-run sync of the server, including a run with no changes and a run in which a pair failed.
 - `never` - never run them.
 
-`--dry-run` never runs commands, and a server whose connection failed runs none. A command failure is recorded and does not undo any write; the sequence stops at the first failing command.
+`--dry-run` never runs commands, and a server whose connection failed runs none. If reconnecting or rechecking remote paths blocks the command sequence, domsync reports the first pending command as skipped with the reason. A command failure is recorded and does not undo any write; the sequence stops at the first failing command.
 
 An ordinary `on_change` run skips commands once the files match. To resume after a command failure, first check whether that command already took effect. For example, if the second command failed on `router`, preview the remaining commands and run them when safe.
 
@@ -242,7 +244,7 @@ This uses the current configuration and runs commands from the indicated positio
 
 **Host keys are always verified.** This is true for key-file authentication and for ssh-agent authentication alike. There is no trust-on-first-use mode.
 
-Config validation runs before SSH is dialled: a missing key file, a missing `known_hosts`, an empty `ssh_key` with `SSH_AUTH_SOCK` unset, or a `source` that is not a regular file fails with exit code 1 before any connection is attempted. Disabled servers are exempt from these filesystem checks.
+Config validation runs before SSH is dialled: a missing key file, a missing `known_hosts`, an empty `ssh_key` with `SSH_AUTH_SOCK` unset, or an enabled `source` with a missing parent directory or a non-regular file fails with exit code 1 before any connection is attempted. Disabled servers are exempt from these filesystem checks.
 
 ## Validation
 
@@ -307,7 +309,7 @@ So update those installs with `brew upgrade --cask domsync` or `npm i -g @domsyn
 
 ## Uninstall
 
-`domsync uninstall` removes what the installation created: the binary and the cache directory (`os.UserCacheDir()/domsync`, which holds the update cache). It never touches your config, domain lists or log file.
+`domsync uninstall` removes the binary and, if recognized, the update cache at `os.UserCacheDir()/domsync/update.json`. Uninstall and its dry run leave `update.json` alone if it is not in domsync's cache format, overlaps a path in the discovered config (including a parked server's files), or the selected config is invalid or unreadable. No config or SSH credentials are needed to uninstall. The cache directory is removed only if it is empty; symlinks and unrelated files are left alone.
 
 ```sh
 domsync uninstall             # asks: Удалить domsync и созданные им файлы? [y/N]
@@ -317,11 +319,11 @@ domsync --dry-run uninstall   # print what would be removed and change nothing
 
 Enter, or anything other than `y`, `yes`, `д` or `да`, cancels and exits with code 4. Without a terminal the question cannot be asked, so `--yes` is required.
 
-The install method is detected the same way as for updates. Homebrew and npm installs are removed through the package manager: domsync runs `brew uninstall --cask --zap domsync` or `npm uninstall -g @domsync/domsync` itself and then removes the cache directory. The cask declares a `zap` stanza for that directory, so `brew uninstall --cask --zap domsync` is just as complete without this command. Before removing a managed install, domsync checks the resolved binary against `brew --caskroom domsync` or `npm root -g`. A local npm install, an unavailable manager or an unrecognized layout stops automatic removal with code 4 and leaves the cache intact. For a confirmed global npm install on Windows the running package cannot delete itself. The command removes the cache, prints the manual command and exits 4.
+The install method is detected the same way as for updates. For a managed install, domsync first checks that the package manager owns the resolved binary using `brew --caskroom domsync` or `npm root -g`. If it cannot confirm ownership (for example, for a local npm install or an unavailable manager), it exits with code 4 and leaves the cache intact. It then runs `brew uninstall --cask domsync` or `npm uninstall -g @domsync/domsync` and cleans up the update cache. Running either package-manager command directly leaves the update cache in place. On Windows, a running global npm install cannot remove itself: domsync attempts cache cleanup, prints the manual uninstall command, and exits with code 4.
 
 The empty hidden `.<name>.lock` beside a config (`.domsync.lock` for `domsync.yaml`) is a run lock, not an install artifact; it goes away with the config.
 
-With `--json` the output is the usual envelope, with `removed` listing the paths and `dry_run` set for `--dry-run`.
+In a successful `--json` report, `removed` lists the paths actually removed (or the paths that would be removed when `dry_run` is set).
 
 ## Output
 

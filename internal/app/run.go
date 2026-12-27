@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -100,9 +101,7 @@ func writeRunResult(cli CLI, stdout, stderr io.Writer, rep *report.Report, err e
 			}
 		}
 		if cli.JSON {
-			if encErr := report.JSON(stdout, rep); encErr != nil {
-				fmt.Fprintln(stderr, encErr)
-			}
+			writeJSONResult(stdout, stderr, rep)
 		} else if !cli.Quiet {
 			report.Human(stderr, rep)
 		}
@@ -110,11 +109,7 @@ func writeRunResult(cli CLI, stdout, stderr io.Writer, rep *report.Report, err e
 		return code
 	}
 	if cli.JSON {
-		if err := report.JSON(stdout, rep); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 0
+		return writeJSONResult(stdout, stderr, rep)
 	}
 	if !cli.Quiet {
 		report.Human(stdout, rep)
@@ -124,6 +119,41 @@ func writeRunResult(cli CLI, stdout, stderr io.Writer, rep *report.Report, err e
 		}
 	}
 	return 0
+}
+
+func writeJSONResult(stdout, stderr io.Writer, result any) int {
+	var err error
+	if rep, ok := result.(*report.Report); ok {
+		err = report.JSON(stdout, rep)
+	} else {
+		encoder := json.NewEncoder(stdout)
+		encoder.SetEscapeHTML(false)
+		err = encoder.Encode(result)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func writeCommandFailure(cli CLI, stdout, stderr io.Writer, code int, message string) int {
+	var payload any
+	if cli.JSON {
+		payload = report.Failure(code, errors.New(message))
+	}
+	return emitCommandFailure(stdout, stderr, code, message, payload, false)
+}
+
+func emitCommandFailure(stdout, stderr io.Writer, code int, message string, payload any, jsonFirst bool) int {
+	if payload != nil && jsonFirst {
+		writeJSONResult(stdout, stderr, payload)
+	}
+	fmt.Fprintln(stderr, message)
+	if payload != nil && !jsonFirst {
+		writeJSONResult(stdout, stderr, payload)
+	}
+	return code
 }
 
 func dialConfig(ctx context.Context, srv config.Server) (Runner, error) {

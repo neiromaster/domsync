@@ -2,12 +2,8 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
-	"io/fs"
-	"os"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/neiromaster/domsync/internal/config"
@@ -19,10 +15,10 @@ import (
 )
 
 type Runner interface {
+	commandRunner
 	ResolvePath(ctx context.Context, path string, backup bool) (string, error)
 	ReadFile(ctx context.Context, path string) ([]byte, error)
 	WriteFileAtomic(ctx context.Context, path string, data []byte, opts sshclient.WriteOptions) (sshclient.WriteResult, error)
-	Run(ctx context.Context, command string, timeout time.Duration) (sshclient.CommandResult, error)
 	Close() error
 }
 
@@ -79,7 +75,9 @@ func Sync(ctx context.Context, opts SyncOptions, dial func(context.Context, conf
 			return rep, firstErr
 		}
 	}
-	checkForUpdate(ctx, opts, cfg, rep)
+	if ctx.Err() == nil {
+		checkForUpdate(ctx, opts, cfg, rep)
+	}
 	return rep, firstErr
 }
 
@@ -96,28 +94,33 @@ func syncServer(ctx context.Context, opts SyncOptions, srv config.Server, remote
 		return result, nil
 	}
 
-	runner, err := dial(ctx, srv)
+	connect := func() (Runner, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return dial(ctx, srv)
+	}
+	runner, err := connect()
 	if err != nil {
 		result.OK = false
 		result.SkippedPairs = len(srv.Files)
 		result.Error = &report.ErrorInfo{Code: 3, Message: err.Error()}
 		return result, withCode(3, err)
 	}
-	defer func() { _ = runner.Close() }()
+	conn := syncConnection{runner: runner, connect: connect, remoteFiles: remoteFiles}
+	defer conn.close()
+
+	var initialCheck remotePathCheck
+	if len(remoteFiles) > 1 || (len(remoteFiles) == 1 && remoteFiles[0].BackupEnabled()) {
+		initialCheck = remoteConflicts(ctx, runner, remoteFiles)
+		conn.conflicts = initialCheck.conflicts
+		if target := initialCheck.interruptedTarget; target != "" {
+			conn.invalidate(initialCheck.conflicts[target])
+		}
+	}
 
 	var firstErr error
-	conflicts := remoteConflicts(ctx, runner, remoteFiles)
-	for _, pair := range srv.Files {
-		var file *report.FileResult
-		err := conflicts[pair.Target]
-		if err != nil {
-			file = &report.FileResult{Source: pair.Source, Target: pair.Target, Error: &report.ErrorInfo{Code: 3, Message: err.Error()}}
-			err = withCode(3, err)
-		} else {
-			file, err = syncPair(ctx, runner, pair, opts.DryRun, opts.Strict)
-		}
-		result.Files = append(result.Files, *file)
-		result.Changed = result.Changed || file.Changed
+	recordError := func(err error) {
 		if err != nil {
 			result.OK = false
 			if firstErr == nil {
@@ -125,57 +128,103 @@ func syncServer(ctx context.Context, opts SyncOptions, srv config.Server, remote
 			}
 		}
 	}
-
-	if !opts.DryRun && runsPostWrite(srv.PostWrite, result.Changed) {
-		if err := runPostWrite(ctx, runner, srv.PostWrite, 1, &result); err != nil {
-			result.OK = false
-			if firstErr == nil {
-				firstErr = err
-			}
+	if target := initialCheck.interruptedTarget; target != "" && !slices.ContainsFunc(srv.Files, func(pair config.Pair) bool { return pair.Target == target }) {
+		err := fmt.Errorf("resolve shared remote paths for target %q: %w", target, initialCheck.conflicts[target])
+		result.Error = &report.ErrorInfo{Code: 3, Message: err.Error()}
+		recordError(withCode(3, err))
+	}
+	for _, pair := range srv.Files {
+		var file *report.FileResult
+		var err error
+		if pair.Target == initialCheck.interruptedTarget {
+			file, err = remotePairFailure(pair, initialCheck.conflicts[pair.Target])
+		} else {
+			file, err = conn.syncPair(ctx, pair, opts)
 		}
+		result.Files = append(result.Files, *file)
+		result.Changed = result.Changed || file.Changed
+		recordError(err)
+	}
+
+	if !opts.DryRun && len(srv.PostWrite.Commands) > 0 && runsPostWrite(srv.PostWrite, result.Changed) {
+		if err := conn.ready(ctx); err != nil {
+			result.Commands = append(result.Commands, report.Command{Command: srv.PostWrite.Commands[0], Skipped: true, Error: err.Error()})
+			recordError(withCode(3, err))
+		} else {
+			commands, err := runPostWrite(ctx, conn.runner, srv.Name, srv.PostWrite, 1)
+			result.Commands = commands
+			recordError(err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		recordError(withCode(3, err))
 	}
 	return result, firstErr
 }
 
-func runsPostWrite(post config.PostWrite, changed bool) bool {
-	switch post.Run {
-	case "always":
-		return true
-	case "on_change":
-		return changed
-	default:
-		return false
+type syncConnection struct {
+	runner      Runner
+	connect     func() (Runner, error)
+	remoteFiles []config.Pair
+	conflicts   map[string]error
+	failure     error
+	reconnected bool
+}
+
+func (c *syncConnection) close() {
+	if c.runner != nil {
+		_ = c.runner.Close()
+		c.runner = nil
 	}
 }
 
-func runPostWrite(ctx context.Context, runner Runner, post config.PostWrite, from int, server *report.ServerResult) error {
-	timeout := time.Duration(post.Timeout)
-	for i, command := range post.Commands[from-1:] {
-		start := time.Now()
-		result, err := runner.Run(ctx, command, timeout)
-		entry := report.Command{
-			Command:    command,
-			ExitCode:   result.ExitCode,
-			Stdout:     result.Stdout,
-			Stderr:     result.Stderr,
-			DurationMS: time.Since(start).Milliseconds(),
-		}
-		if err != nil {
-			entry.Error = err.Error()
-		}
-		server.Commands = append(server.Commands, entry)
-		if err != nil || result.ExitCode != 0 {
-			return withCode(5, fmt.Errorf("server %s, post_write command %d: %w", server.Name, from+i, commandError(command, result, err)))
-		}
-	}
-	return nil
+func (c *syncConnection) invalidate(err error) {
+	c.close()
+	c.failure = err
 }
 
-func commandError(command string, result sshclient.CommandResult, err error) error {
+func (c *syncConnection) ready(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.runner != nil {
+		return nil
+	}
+	if c.reconnected {
+		return c.failure
+	}
+	c.reconnected = true
+	runner, err := c.connect()
 	if err != nil {
-		return fmt.Errorf("%q: %w", command, err)
+		c.failure = fmt.Errorf("reconnect: %w", err)
+		return c.failure
 	}
-	return fmt.Errorf("%q: exit %d: %s", command, result.ExitCode, strings.TrimSpace(result.Stderr))
+	c.runner = runner
+	check := remoteConflicts(ctx, runner, c.remoteFiles)
+	if check.unresolved != nil {
+		c.invalidate(fmt.Errorf("revalidate shared remote paths: %w", check.unresolved))
+		return c.failure
+	}
+	c.conflicts = check.conflicts
+	return ctx.Err()
+}
+
+func (c *syncConnection) syncPair(ctx context.Context, pair config.Pair, opts SyncOptions) (*report.FileResult, error) {
+	if err := c.ready(ctx); err != nil {
+		return remotePairFailure(pair, err)
+	}
+	if err := c.conflicts[pair.Target]; err != nil {
+		return remotePairFailure(pair, err)
+	}
+	file, err := syncPair(ctx, c.runner, pair, opts.DryRun, opts.Strict)
+	if ExitCode(err) == 3 && sshclient.IsTransportFailure(err) {
+		c.invalidate(err)
+	}
+	return file, err
+}
+
+func remotePairFailure(pair config.Pair, err error) (*report.FileResult, error) {
+	return &report.FileResult{Source: pair.Source, Target: pair.Target, Error: &report.ErrorInfo{Code: 3, Message: err.Error()}}, withCode(3, err)
 }
 
 func checkForUpdate(ctx context.Context, opts SyncOptions, cfg *config.Config, rep *report.Report) {
@@ -202,25 +251,6 @@ func checkForUpdate(ctx context.Context, opts SyncOptions, cfg *config.Config, r
 			Available: true,
 		}
 	}
-}
-
-func readLocal(path string) ([]byte, error) {
-	file, err := os.Open(path) //nolint:gosec // path is the user-configured domain list location
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer func() { _ = file.Close() }()
-	data, err := io.ReadAll(io.LimitReader(file, maxLocalSize+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > maxLocalSize {
-		return nil, fmt.Errorf("%s: larger than %d bytes", path, maxLocalSize)
-	}
-	return data, nil
 }
 
 func reportMoves(moves []domainlist.Move) []report.Move {

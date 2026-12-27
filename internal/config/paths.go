@@ -36,7 +36,7 @@ const (
 
 // A cache write can create several missing directories. Resolve the closest
 // existing ancestor, then append the missing suffix to its physical path.
-func resolveLocalPath(name string, followDangling bool) (string, error) {
+func resolveLocalPath(name string, use pathUse) (string, error) {
 	ancestor := name
 	for links := 0; links <= 40; {
 		resolved, err := filepath.EvalSymlinks(ancestor)
@@ -54,7 +54,7 @@ func resolveLocalPath(name string, followDangling bool) (string, error) {
 			return "", err
 		}
 		if dest, e := os.Readlink(ancestor); e == nil {
-			if !followDangling {
+			if use != reservedPath {
 				return "", fmt.Errorf("dangling symlink %q", ancestor)
 			}
 			if !filepath.IsAbs(dest) {
@@ -81,7 +81,7 @@ func (paths localPaths) check(name, field string, use pathUse) (localPath, error
 	if err != nil && !errors.Is(err, os.ErrNotExist) && !optional {
 		return localPath{}, fmt.Errorf("%s: %w", field, err)
 	}
-	resolved, err := resolveLocalPath(name, optional)
+	resolved, err := resolveLocalPath(name, use)
 	if err != nil {
 		if !optional {
 			return localPath{}, fmt.Errorf("%s: %w", field, err)
@@ -90,15 +90,19 @@ func (paths localPaths) check(name, field string, use pathUse) (localPath, error
 		resolved = name
 	}
 	candidate := localPath{resolved, field, info, writable}
+	return candidate, paths.checkOverlap(name, candidate)
+}
+
+func (paths localPaths) checkOverlap(name string, candidate localPath) error {
 	for _, prev := range paths {
 		if !prev.writable && !candidate.writable {
 			continue
 		}
 		if prev.overlaps(candidate) {
-			return localPath{}, fmt.Errorf("%s %q conflicts with %s", field, name, prev.field)
+			return fmt.Errorf("%s %q conflicts with %s", candidate.field, name, prev.field)
 		}
 	}
-	return candidate, nil
+	return nil
 }
 
 func samePath(a, b string) bool {
@@ -147,9 +151,23 @@ func (c *Config) CanUseCache(name string) bool {
 	return cache.info == nil || cache.info.Mode().IsRegular()
 }
 
+// CanRemoveCache checks configured paths without requiring a config or SSH credentials.
+func CanRemoveCache(explicit, name string) bool {
+	path, err := Discover(explicit)
+	if err != nil {
+		return errors.Is(err, errConfigNotFound)
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	cfg, err := loadShape(path, validationScope{mode: retryPreviewValidation})
+	return err == nil && cfg.validatePaths(retryValidation) == nil && cfg.CanUseCache(name)
+}
+
 // During a retry only the run lock is writable. Parked and unused files
 // reserve their paths without having to exist on this machine.
-func (c *Config) validatePaths(retry bool) error {
+func (c *Config) validatePaths(mode validationMode) error {
 	c.paths = nil
 	add := func(name, field string, use pathUse) error {
 		if name == "" || (use == reservedPath && !filepath.IsAbs(name)) {
@@ -169,7 +187,7 @@ func (c *Config) validatePaths(retry bool) error {
 		return err
 	}
 	logUse := writePath
-	if retry {
+	if mode == retryValidation {
 		logUse = reservedPath
 	}
 	if err := add(c.Logging.File, "logging.file", logUse); err != nil {
@@ -177,7 +195,7 @@ func (c *Config) validatePaths(retry bool) error {
 	}
 	for i, s := range c.Servers {
 		sshUse, sourceUse := readPath, writePath
-		if retry || !s.IsEnabled() {
+		if mode == retryValidation || !s.IsEnabled() {
 			sshUse, sourceUse = reservedPath, reservedPath
 		}
 		label := serverLabel(i, s)
@@ -188,7 +206,16 @@ func (c *Config) validatePaths(retry bool) error {
 			return err
 		}
 		for j, p := range s.Files {
-			if err := add(p.Source, fmt.Sprintf("%s.files[%d].source", label, j), sourceUse); err != nil {
+			field := fmt.Sprintf("%s.files[%d].source", label, j)
+			if sourceUse == writePath {
+				entry := localPath{p.SourceIdentity.Destination(), field, p.SourceIdentity.FileInfo(), true}
+				if err := c.paths.checkOverlap(p.Source, entry); err != nil {
+					return err
+				}
+				c.paths = append(c.paths, entry)
+				continue
+			}
+			if err := add(p.Source, field, sourceUse); err != nil {
 				return err
 			}
 		}

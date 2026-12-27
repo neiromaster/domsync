@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/neiromaster/domsync/internal/report"
 	"github.com/neiromaster/domsync/internal/testutil/sshtest"
+	"github.com/neiromaster/domsync/internal/update"
 )
 
 type runDocument struct {
@@ -124,6 +126,46 @@ func TestRunJSONReportsLogFailureAtTopLevel(t *testing.T) {
 	if len(doc.Servers) != 1 || !doc.Servers[0].OK {
 		t.Fatalf("servers = %+v in %s", doc.Servers, out.String())
 	}
+}
+
+type rejectedOutput struct{}
+
+func (rejectedOutput) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestJSONOutputFailureExitCodes(t *testing.T) {
+	t.Run("validate file", func(t *testing.T) {
+		cfg, _ := setupOne(t, "invalid entry\n", "")
+		var stderr bytes.Buffer
+		code := Run([]string{"--config", cfg, "--json", "validate"}, strings.NewReader(""), rejectedOutput{}, &stderr)
+		if code != 1 || stderr.String() != io.ErrClosedPipe.Error()+"\n" {
+			t.Fatalf("exit = %d, stderr = %q; want encoding error only", code, &stderr)
+		}
+	})
+	t.Run("validate config", func(t *testing.T) {
+		cfg := filepath.Join(t.TempDir(), "missing.yaml")
+		var stderr bytes.Buffer
+		code := Run([]string{"--config", cfg, "--json", "validate"}, strings.NewReader(""), rejectedOutput{}, &stderr)
+		first, rest, _ := strings.Cut(stderr.String(), "\n")
+		if code != 1 || first != io.ErrClosedPipe.Error() || !strings.HasPrefix(rest, "domsync: ") || !strings.Contains(rest, cfg) {
+			t.Fatalf("exit = %d, stderr = %q; want encoding error followed by config error", code, &stderr)
+		}
+	})
+	t.Run("update", func(t *testing.T) {
+		var stderr bytes.Buffer
+		code := Run([]string{"--dry-run", "--json", "update"}, strings.NewReader(""), rejectedOutput{}, &stderr)
+		if code != 4 || !strings.HasPrefix(stderr.String(), "domsync: --dry-run") || !strings.HasSuffix(stderr.String(), "\n"+io.ErrClosedPipe.Error()+"\n") {
+			t.Fatalf("exit = %d, stderr = %q; want command error followed by encoding error", code, &stderr)
+		}
+	})
+	t.Run("uninstall", func(t *testing.T) {
+		env := newUninstallEnv(t, update.InstallStandalone, runtime.GOOS)
+		env.isTerminal = func(io.Reader) bool { return false }
+		var stderr bytes.Buffer
+		code := env.run([]string{"--json", "uninstall"}, strings.NewReader(""), rejectedOutput{}, &stderr)
+		if code != 4 || !strings.HasPrefix(stderr.String(), "domsync: ") || !strings.Contains(stderr.String(), "--yes\n"+io.ErrClosedPipe.Error()+"\n") {
+			t.Fatalf("exit = %d, stderr = %q; want command error followed by encoding error", code, &stderr)
+		}
+	})
 }
 
 func TestQuietFailureOnlyPrintsErrors(t *testing.T) {

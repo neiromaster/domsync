@@ -956,11 +956,14 @@ servers:
     known_hosts: known_hosts
     files: [{source: cache/domains, target: /one}]
 `)
+	base := filepath.Dir(p)
+	if err := os.Mkdir(filepath.Join(base, "cache"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cfg, err := Load(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := filepath.Dir(p)
 	for _, path := range []string{"cache/domains/update.json", "cache/domains/nested/update.json"} {
 		if cfg.CanUseCache(filepath.Join(base, path)) {
 			t.Errorf("would create directory at source for %s", path)
@@ -1011,7 +1014,8 @@ logging: {file: ~/log}
 func TestWritableFilesCannotBlockSourceDirectories(t *testing.T) {
 	const base = `version: 2
 servers:
-  - name: live
+  - name: parked
+    enabled: false
     host: example
     user: u
     ssh_key: key
@@ -1023,7 +1027,13 @@ servers:
 	for _, tc := range []struct{ name, cfg string }{
 		{"log", base + "logging: {file: parent}\n"},
 		{"lock", strings.Replace(base, "parent/", ".domsync.lock/", 1)},
-		{"second source", base + "      - source: parent\n        target: /two\n"},
+		{"active source", base + `  - name: live
+    host: example
+    user: u
+    ssh_key: key
+    known_hosts: known_hosts
+    files: [{source: parent, target: /two}]
+`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := Load(writeConfig(t, tc.cfg)); err == nil || !strings.Contains(err.Error(), "conflicts") {

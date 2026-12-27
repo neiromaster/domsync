@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -163,6 +165,131 @@ func TestRunTimeout(t *testing.T) {
 	}
 }
 
+func TestDialCancellationInterruptsHandshake(t *testing.T) {
+	env := sshtest.Start(t)
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		var banner [1]byte
+		if _, err := conn.Read(banner[:]); err == nil {
+			cancel()
+			<-t.Context().Done()
+		}
+	}()
+
+	client, err := Dial(ctx, Options{
+		Host: env.Host, Port: listener.Addr().(*net.TCPAddr).Port, User: "u",
+		KeyPath: env.KeyPath, KnownHosts: env.KnownHostsPath, Timeout: time.Second,
+	})
+	if client != nil {
+		_ = client.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context cancellation during the handshake", err)
+	}
+}
+
+type stallingAgent struct {
+	agent.Agent
+	operation string
+	cancel    context.CancelFunc
+	release   <-chan struct{}
+}
+
+func (a stallingAgent) List() ([]*agent.Key, error) {
+	a.stall("list")
+	return a.Agent.List()
+}
+
+func (a stallingAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	a.stall("sign")
+	return a.Agent.Sign(key, data)
+}
+
+func (a stallingAgent) stall(operation string) {
+	if a.operation == operation {
+		a.cancel()
+		<-a.release
+	}
+}
+
+func TestDialCancellationInterruptsAgent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix sockets")
+	}
+	env := sshtest.Start(t)
+	key, err := os.ReadFile(env.KeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey, err := ssh.ParseRawPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, operation := range []string{"list", "sign"} {
+		t.Run(operation, func(t *testing.T) {
+			dir, err := os.MkdirTemp("/tmp", "domsync-agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			socket := filepath.Join(dir, "agent.sock")
+			listener, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = listener.Close() }()
+			t.Setenv("SSH_AUTH_SOCK", socket)
+			keyring := agent.NewKeyring()
+			if err := keyring.Add(agent.AddedKey{PrivateKey: privateKey}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			release := make(chan struct{})
+			defer close(release)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_ = agent.ServeAgent(stallingAgent{keyring, operation, cancel, release}, conn)
+			}()
+
+			start := time.Now()
+			client, err := Dial(ctx, Options{Host: env.Host, Port: env.Port, User: "u", KnownHosts: env.KnownHostsPath, Timeout: 2 * time.Second})
+			if client != nil {
+				_ = client.Close()
+			}
+			if elapsed := time.Since(start); elapsed >= time.Second || !errors.Is(err, context.Canceled) {
+				t.Fatalf("elapsed=%v, error=%v, want prompt cancellation during agent %s", elapsed, err, operation)
+			}
+		})
+	}
+}
+
+func TestClosedClientReportsClosedTransport(t *testing.T) {
+	c := dial(t)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Run(t.Context(), "true", 0); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("error = %v, want closed transport", err)
+	}
+}
+
 func TestUnknownHostKeyRejected(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test SSH server executes sh")
@@ -279,5 +406,110 @@ func TestReadRejectsInvalidFiles(t *testing.T) {
 	}
 	if _, err := c.ReadFile(t.Context(), p); err == nil {
 		t.Error("oversized file accepted")
+	}
+}
+
+func TestResolvePathsBoundsBatchesAndRetainsResults(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SSH fixture requires sh and Unix paths")
+	}
+	t.Setenv("SSH_AUTH_SOCK", "")
+	env := sshtest.Start(t)
+	client, err := Dial(t.Context(), Options{
+		Host: env.Host, Port: env.Port, User: "test", KeyPath: env.KeyPath, KnownHosts: env.KnownHostsPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	dir := t.TempDir()
+	canonicalDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := make([]PathRequest, 51)
+	for i := range paths[:50] {
+		paths[i].Path = filepath.Join(dir, strings.Repeat("'", 200)+fmt.Sprint(i))
+	}
+	paths[50].Path = strings.Repeat("'", 33000)
+	results, err := client.ResolvePaths(t.Context(), paths)
+	if err != nil || len(results) != len(paths) {
+		t.Fatalf("got %d results for %d requests, err=%v", len(results), len(paths), err)
+	}
+	for i, result := range results[:50] {
+		if result.Err != nil || result.Real != filepath.Join(canonicalDir, filepath.Base(paths[i].Path)) {
+			t.Fatalf("result %d: %+v", i, result)
+		}
+	}
+	if results[50].Err == nil || results[50].Real != "" {
+		t.Fatalf("oversized path was accepted: %+v", results[50])
+	}
+	if count := env.ExecCount(); count != 2 {
+		t.Fatalf("expected command size to split into two SSH execs, got %d", count)
+	}
+}
+
+func dialResolveFixture(t *testing.T, hook func(string, io.Writer, func()) string) *Client {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("SSH fixture requires sh and Unix paths")
+	}
+	t.Setenv("SSH_AUTH_SOCK", "")
+	env := sshtest.StartWithExecHook(t, hook)
+	client, err := Dial(t.Context(), Options{
+		Host: env.Host, Port: env.Port, User: "test", KeyPath: env.KeyPath, KnownHosts: env.KnownHostsPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func TestResolvePathsResetsTimeoutForCompletedRecords(t *testing.T) {
+	client := dialResolveFixture(t, func(command string, _ io.Writer, _ func()) string {
+		return strings.Replace(command, "resolve_record 0 ", `resolve() { sleep 0.08; printf '%s\n' "$1"; }
+resolve_record 0 `, 1)
+	})
+	paths := []PathRequest{{Path: "/a"}, {Path: "/b"}, {Path: "/c"}, {Path: "/d"}, {Path: "/e"}, {Path: "/f"}}
+	results, err := client.resolvePaths(t.Context(), paths, 300*time.Millisecond)
+	if err != nil || len(results) != len(paths) {
+		t.Fatalf("results=%+v, err=%v", results, err)
+	}
+	for i, result := range results {
+		if result.Real != paths[i].Path || result.Err != nil {
+			t.Fatalf("result %d: %+v", i, result)
+		}
+	}
+}
+
+func TestResolvePathsIncompleteRecordDoesNotResetTimeout(t *testing.T) {
+	client := dialResolveFixture(t, func(_ string, _ io.Writer, _ func()) string {
+		return `printf '0 +/a\0001 +/b'
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf x; sleep 0.05; done
+printf '\000'`
+	})
+	paths := []PathRequest{{Path: "/a"}, {Path: "/b"}}
+	results, err := client.resolvePaths(t.Context(), paths, 250*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) || len(results) != 1 || results[0].Real != "/a" || results[0].Err != nil {
+		t.Fatalf("results=%+v, err=%v", results, err)
+	}
+}
+
+func TestResolvePathsSeparatesCanonicalPathAndDiagnostics(t *testing.T) {
+	client := dialResolveFixture(t, func(command string, _ io.Writer, _ func()) string {
+		return strings.Replace(command, "resolve_record 0 ", `resolve() {
+  case "$1" in
+    /a) printf 'warning\n' >&2; printf '/canonical/a\n' ;;
+    /b) printf 'unusable stdout\n'; printf 'permission denied\n' >&2; return 1 ;;
+  esac
+}
+resolve_record 0 `, 1)
+	})
+	paths := []PathRequest{{Path: "/a"}, {Path: "/b"}}
+	results, err := client.ResolvePaths(t.Context(), paths)
+	if err != nil || len(results) != 2 || results[0].Real != "/canonical/a" || results[0].Err != nil ||
+		results[1].Real != "" || results[1].Err == nil || results[1].Err.Error() != `cannot resolve remote path "/b": permission denied` {
+		t.Fatalf("results=%+v, err=%v", results, err)
 	}
 }
