@@ -196,20 +196,51 @@ type remotePathCheck struct {
 	interruptedTarget string
 }
 
+type batchPathResolver interface {
+	ResolvePaths(context.Context, []sshclient.PathRequest) ([]sshclient.PathResolution, error)
+}
+
+func pathRequests(pair config.Pair) []sshclient.PathRequest {
+	paths := []sshclient.PathRequest{{Path: pair.Target}}
+	if pair.BackupEnabled() {
+		paths = append(paths, sshclient.PathRequest{Path: pair.Target + pair.BackupSuffix, Backup: true})
+	}
+	return paths
+}
+
 func remoteConflicts(ctx context.Context, r Runner, pairs []config.Pair) remotePathCheck {
+	resolve := r.ResolvePath
+	if batch, ok := r.(batchPathResolver); ok {
+		var paths []sshclient.PathRequest
+		for _, pair := range pairs {
+			paths = append(paths, pathRequests(pair)...)
+		}
+		results, err := batch.ResolvePaths(ctx, paths)
+		if (err == nil && len(results) != len(paths)) || (err != nil && len(results) >= len(paths)) {
+			err = fmt.Errorf("invalid SSH path resolution count: %d of %d", len(results), len(paths))
+		}
+		if err != nil && !sshclient.IsTransportFailure(err) {
+			results = nil
+		}
+		resolve = func(context.Context, string, bool) (string, error) {
+			if len(results) == 0 {
+				return "", err
+			}
+			result := results[0]
+			results = results[1:]
+			return result.Real, result.Err
+		}
+	}
 	check := remotePathCheck{conflicts: make(map[string]error)}
 	seen := make(map[string]string)
 	for _, pair := range pairs {
-		paths := []string{pair.Target}
-		if pair.BackupEnabled() {
-			paths = append(paths, pair.Target+pair.BackupSuffix)
-		}
-		for i, path := range paths {
+		for _, request := range pathRequests(pair) {
+			path := request.Path
 			if err := ctx.Err(); err != nil {
 				check.unresolved = err
 				return check
 			}
-			real, err := r.ResolvePath(ctx, path, i > 0)
+			real, err := resolve(ctx, path, request.Backup)
 			if err != nil {
 				check.conflicts[pair.Target] = err
 				if check.unresolved == nil {

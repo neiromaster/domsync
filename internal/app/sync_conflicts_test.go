@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/neiromaster/domsync/internal/config"
+	"github.com/neiromaster/domsync/internal/sshclient"
+	"github.com/neiromaster/domsync/internal/testutil/sshtest"
 )
 
 func rewriteTestSource(t *testing.T, cfg, source string) {
@@ -219,5 +221,48 @@ func TestSyncConflicts(t *testing.T) {
 				t.Fatal("edit lost")
 			}
 		})
+	}
+}
+
+func TestRemoteConflictsBatchesQuotedPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SSH fixture requires sh and Unix paths")
+	}
+	t.Setenv("SSH_AUTH_SOCK", "")
+	env := sshtest.Start(t)
+	runner, err := sshclient.Dial(t.Context(), sshclient.Options{
+		Host: env.Host, Port: env.Port, User: "test", KeyPath: env.KeyPath, KnownHosts: env.KnownHostsPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = runner.Close() }()
+	dir := t.TempDir()
+	shared := filepath.Join(dir, `domains ' quoted $ list.txt`)
+	alias := filepath.Join(dir, "alias.txt")
+	bad := filepath.Join(dir, "invalid-backup.txt")
+	good := filepath.Join(dir, "independent.txt")
+	writeTestFile(t, shared, "domain.example\n")
+	for _, path := range []string{alias, bad + ".bak"} {
+		if err := os.Symlink(shared, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pairs := []config.Pair{
+		{Target: shared, BackupSuffix: ".bak"}, {Target: alias, BackupSuffix: ".bak"},
+		{Target: bad, BackupSuffix: ".bak"}, {Target: good, BackupSuffix: ".bak"},
+	}
+	check := remoteConflicts(t.Context(), runner, pairs)
+	for _, target := range []string{shared, alias} {
+		if err := check.conflicts[target]; err == nil || !strings.Contains(err.Error(), "share remote path") {
+			t.Fatalf("expected collision for %q, got %v", target, err)
+		}
+	}
+	if err := check.conflicts[bad]; err == nil || !strings.Contains(err.Error(), "invalid backup path") ||
+		check.unresolved == nil || check.conflicts[good] != nil || len(check.conflicts) != 3 || check.interruptedTarget != "" {
+		t.Fatalf("check=%+v", check)
+	}
+	if count := env.ExecCount(); count != 1 {
+		t.Fatalf("remote preflight used %d SSH execs, want 1", count)
 	}
 }
