@@ -184,3 +184,40 @@ func TestSyncSourceModeChanged(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncConflicts(t *testing.T) {
+	for _, tc := range []string{"edit", "create", "delete", "remote", "after write"} {
+		t.Run(tc, func(t *testing.T) {
+			cfg, f := setupOne(t, "a.com\n", "b.com\n")
+			p := filepath.Join(filepath.Dir(cfg), "domains.txt")
+			remove := func() {
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := &editingRunner{fakeRunner: f}
+			edit := func() { writeTestFile(t, p, "edited.com\n") }
+			switch tc {
+			case "edit":
+				r.afterRead = edit
+			case "create":
+				remove()
+				r.afterRead = func() { writeTestFile(t, p, "") }
+			case "delete":
+				r.afterRead = remove
+			case "remote":
+				r.afterRead = func() { f.files["/remote/domains.txt"] = []byte("edited.com\n") }
+			case "after write":
+				r.afterWrite = edit
+			}
+			rep, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg}, func(context.Context, config.Server) (Runner, error) { return r, nil })
+			partial := tc == "after write"
+			if err == nil || rep.Changed != partial || (len(f.writes) > 0) != partial || (len(f.commands) > 0) != partial {
+				t.Fatalf("err=%v writes=%v commands=%v", err, f.writes, f.commands)
+			}
+			if (partial || tc == "edit") && string(mustRead(t, p)) != "edited.com\n" {
+				t.Fatal("edit lost")
+			}
+		})
+	}
+}

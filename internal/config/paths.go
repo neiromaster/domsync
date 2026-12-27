@@ -36,7 +36,7 @@ const (
 
 // A cache write can create several missing directories. Resolve the closest
 // existing ancestor, then append the missing suffix to its physical path.
-func resolveLocalPath(name string, followDangling bool) (string, error) {
+func resolveLocalPath(name string, use pathUse) (string, error) {
 	ancestor := name
 	for links := 0; links <= 40; {
 		resolved, err := filepath.EvalSymlinks(ancestor)
@@ -54,7 +54,7 @@ func resolveLocalPath(name string, followDangling bool) (string, error) {
 			return "", err
 		}
 		if dest, e := os.Readlink(ancestor); e == nil {
-			if !followDangling {
+			if use != reservedPath {
 				return "", fmt.Errorf("dangling symlink %q", ancestor)
 			}
 			if !filepath.IsAbs(dest) {
@@ -81,7 +81,7 @@ func (paths localPaths) check(name, field string, use pathUse) (localPath, error
 	if err != nil && !errors.Is(err, os.ErrNotExist) && !optional {
 		return localPath{}, fmt.Errorf("%s: %w", field, err)
 	}
-	resolved, err := resolveLocalPath(name, optional)
+	resolved, err := resolveLocalPath(name, use)
 	if err != nil {
 		if !optional {
 			return localPath{}, fmt.Errorf("%s: %w", field, err)
@@ -153,7 +153,7 @@ func (c *Config) CanUseCache(name string) bool {
 
 // During a retry only the run lock is writable. Parked and unused files
 // reserve their paths without having to exist on this machine.
-func (c *Config) validatePaths(retry bool) error {
+func (c *Config) validatePaths(mode validationMode) error {
 	c.paths = nil
 	add := func(name, field string, use pathUse) error {
 		if name == "" || (use == reservedPath && !filepath.IsAbs(name)) {
@@ -173,7 +173,7 @@ func (c *Config) validatePaths(retry bool) error {
 		return err
 	}
 	logUse := writePath
-	if retry {
+	if mode == retryValidation {
 		logUse = reservedPath
 	}
 	if err := add(c.Logging.File, "logging.file", logUse); err != nil {
@@ -181,7 +181,7 @@ func (c *Config) validatePaths(retry bool) error {
 	}
 	for i, s := range c.Servers {
 		sshUse, sourceUse := readPath, writePath
-		if retry || !s.IsEnabled() {
+		if mode == retryValidation || !s.IsEnabled() {
 			sshUse, sourceUse = reservedPath, reservedPath
 		}
 		label := serverLabel(i, s)
