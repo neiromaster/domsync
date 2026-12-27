@@ -135,20 +135,3 @@ func (id Identity) open() (*os.File, error) {
 	}
 	return file, nil
 }
-
-// OpenDirectory pins the destination directory for staging, cleanup and rename.
-func (id Identity) OpenDirectory() (*os.Root, error) {
-	root, err := os.OpenRoot(filepath.Dir(id.destination))
-	if err != nil {
-		return nil, err
-	}
-	info, err := root.Stat(".")
-	if err == nil && !os.SameFile(id.directoryInfo, info) {
-		err = id.changed()
-	}
-	if err != nil {
-		_ = root.Close()
-		return nil, err
-	}
-	return root, nil
-}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/neiromaster/domsync/internal/config"
 	"github.com/neiromaster/domsync/internal/domainlist"
+	"github.com/neiromaster/domsync/internal/localfile"
 	"github.com/neiromaster/domsync/internal/report"
 	"github.com/neiromaster/domsync/internal/sshclient"
 )
@@ -59,34 +60,41 @@ func syncPair(ctx context.Context, runner Runner, pair config.Pair, dryRun, stri
 	if len(renderedLocal) > maxLocalSize || len(renderedRemote) > maxLocalSize {
 		return fail(2, fmt.Errorf("merged file exceeds %d bytes", maxLocalSize))
 	}
-	routerChanged := !bytes.Equal(renderedRemote, remoteBytes)
-	localChanged := !bytes.Equal(renderedLocal, localBytes)
+	change := pairChange{
+		beforeLocal: localBytes, beforeRemote: remoteBytes,
+		local: renderedLocal, remote: renderedRemote,
+		localChanged:  !bytes.Equal(renderedLocal, localBytes),
+		remoteChanged: !bytes.Equal(renderedRemote, remoteBytes),
+	}
 
 	result.OK = true
-	result.Changed = dryRun && (routerChanged || localChanged)
+	result.Changed = dryRun && (change.remoteChanged || change.localChanged)
 	result.Total = plan.Count()
 	result.Sections = plan.SectionCount()
 	result.Router = &report.FileDelta{
 		Path:    pair.Target,
-		Changed: routerChanged,
-		Skipped: dryRun && routerChanged,
+		Changed: change.remoteChanged,
+		Skipped: dryRun && change.remoteChanged,
 		Added:   plan.RouterAdded,
 		Removed: plan.RouterRemoved,
 	}
 	result.Local = &report.FileDelta{
 		Path:    pair.Source,
-		Changed: localChanged,
-		Skipped: dryRun && localChanged,
+		Changed: change.localChanged,
+		Skipped: dryRun && change.localChanged,
 		Added:   plan.LocalAdded,
 		Removed: plan.LocalRemoved,
 		Moved:   reportMoves(plan.LocalMoved),
 	}
-	if dryRun || (!routerChanged && !localChanged) {
+	if dryRun || (!change.remoteChanged && !change.localChanged) {
 		return result, nil
 	}
-	change := pairChange{beforeLocal: localBytes, beforeRemote: remoteBytes, local: renderedLocal, remote: renderedRemote}
-	err = change.apply(ctx, runner, pair, result)
-	result.Changed = result.Router.Written || result.Local.Written
+	applied, err := change.apply(ctx, runner, pair)
+	result.Router.Written = applied.remoteWritten
+	result.Router.Backup = applied.remoteWrite.BackupPath
+	result.Router.Unverified = applied.remoteWrite.Unverified
+	result.Local.Written = applied.localWritten
+	result.Changed = applied.remoteWritten || applied.localWritten
 	if err != nil {
 		return fail(ExitCode(err), err)
 	}
@@ -94,8 +102,14 @@ func syncPair(ctx context.Context, runner Runner, pair config.Pair, dryRun, stri
 }
 
 type pairChange struct {
-	beforeLocal, beforeRemote []byte
-	local, remote             []byte
+	beforeLocal, beforeRemote   []byte
+	local, remote               []byte
+	localChanged, remoteChanged bool
+}
+
+type applyResult struct {
+	localWritten, remoteWritten bool
+	remoteWrite                 sshclient.WriteResult
 }
 
 func readRemote(ctx context.Context, r Runner, path string) ([]byte, error) {
@@ -116,28 +130,29 @@ func sameSnapshot(before, now []byte) bool {
 	return (before == nil) == (now == nil) && bytes.Equal(before, now)
 }
 
-func (c pairChange) apply(ctx context.Context, runner Runner, pair config.Pair, result *report.FileResult) error {
+func (c pairChange) apply(ctx context.Context, runner Runner, pair config.Pair) (applyResult, error) {
+	var result applyResult
 	remote, err := readRemote(ctx, runner, pair.Target)
 	if err != nil {
-		return withCode(3, err)
+		return result, withCode(3, err)
 	}
 	if !sameSnapshot(c.beforeRemote, remote) {
-		return withCode(3, fmt.Errorf("%s changed during sync", pair.Target))
+		return result, withCode(3, fmt.Errorf("%s changed during sync", pair.Target))
 	}
-	var staged *stagedLocal
-	if result.Local.Changed {
-		staged, err = stageLocal(pair.SourceIdentity, c.local)
+	var staged *localfile.StagedWrite
+	if c.localChanged {
+		staged, err = pair.SourceIdentity.StageWrite(c.local)
 		if err != nil {
-			return withCode(1, err)
+			return result, withCode(1, err)
 		}
-		defer staged.cleanup()
+		defer staged.Cleanup()
 	}
 	if err := checkLocal(pair, c.beforeLocal); err != nil {
-		return withCode(1, err)
+		return result, withCode(1, err)
 	}
-	if result.Router.Changed {
+	if c.remoteChanged {
 		if err := ctx.Err(); err != nil {
-			return withCode(3, err)
+			return result, withCode(3, err)
 		}
 		written, err := runner.WriteFileAtomic(ctx, pair.Target, c.remote, sshclient.WriteOptions{
 			Expected:     c.beforeRemote,
@@ -145,28 +160,27 @@ func (c pairChange) apply(ctx context.Context, runner Runner, pair config.Pair, 
 			Backup:       pair.BackupEnabled(),
 			BackupSuffix: pair.BackupSuffix,
 		})
-		result.Router.Backup = written.BackupPath
-		result.Router.Unverified = written.Unverified
+		result.remoteWrite = written
 		if err != nil {
-			return withCode(3, err)
+			return result, withCode(3, err)
 		}
-		result.Router.Written = true
+		result.remoteWritten = true
 	}
 	if staged != nil {
-		if result.Router.Written {
+		if result.remoteWritten {
 			if err := checkLocal(pair, c.beforeLocal); err != nil {
-				return withCode(1, err)
+				return result, withCode(1, err)
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			return withCode(3, err)
+			return result, withCode(3, err)
 		}
-		if err := staged.commit(); err != nil {
-			return withCode(1, err)
+		if err := staged.Commit(); err != nil {
+			return result, withCode(1, err)
 		}
-		result.Local.Written = true
+		result.localWritten = true
 	}
-	return nil
+	return result, nil
 }
 
 func checkLocal(pair config.Pair, expected []byte) error {

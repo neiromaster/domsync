@@ -260,6 +260,9 @@ type cancelingUploadRunner struct {
 
 func (r cancelingUploadRunner) WriteFileAtomic(ctx context.Context, path string, b []byte, opts sshclient.WriteOptions) (sshclient.WriteResult, error) {
 	result, err := r.fakeRunner.WriteFileAtomic(ctx, path, b, opts)
+	if err == nil && opts.Backup {
+		result.BackupPath = path + opts.BackupSuffix
+	}
 	r.cancel()
 	return result, err
 }
@@ -273,6 +276,9 @@ func TestSyncCancellationBeforeLocalCommit(t *testing.T) {
 	file := onlyFile(t, rep)
 	if ExitCode(err) != 3 || !errors.Is(err, context.Canceled) || !file.Changed || !file.Router.Written || file.Local.Written || len(runner.commands) != 0 {
 		t.Fatalf("err=%v, file=%+v, commands=%v", err, file, runner.commands)
+	}
+	if got := file.Router.Backup; got != "/remote/domains.txt.domsync.bak" {
+		t.Fatalf("confirmed router backup = %q", got)
 	}
 	contents, err := os.ReadFile(file.Source)
 	if err != nil || string(contents) != local {

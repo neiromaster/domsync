@@ -48,7 +48,8 @@ func retryPostWrite(ctx context.Context, cli CLI, dial func(context.Context, con
 			return nil, withCode(3, err)
 		}
 		defer func() { _ = runner.Close() }()
-		if err := runPostWrite(ctx, runner, post, cmd.From, result); err != nil {
+		result.Commands, err = runPostWrite(ctx, runner, srv.Name, post, cmd.From)
+		if err != nil {
 			rep.OK, result.OK = false, false
 			return rep, err
 		}

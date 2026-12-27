@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/neiromaster/domsync/internal/config"
@@ -16,10 +15,10 @@ import (
 )
 
 type Runner interface {
+	commandRunner
 	ResolvePath(ctx context.Context, path string, backup bool) (string, error)
 	ReadFile(ctx context.Context, path string) ([]byte, error)
 	WriteFileAtomic(ctx context.Context, path string, data []byte, opts sshclient.WriteOptions) (sshclient.WriteResult, error)
-	Run(ctx context.Context, command string, timeout time.Duration) (sshclient.CommandResult, error)
 	Close() error
 }
 
@@ -152,7 +151,9 @@ func syncServer(ctx context.Context, opts SyncOptions, srv config.Server, remote
 			result.Commands = append(result.Commands, report.Command{Command: srv.PostWrite.Commands[0], Skipped: true, Error: err.Error()})
 			recordError(withCode(3, err))
 		} else {
-			recordError(runPostWrite(ctx, conn.runner, srv.PostWrite, 1, &result))
+			commands, err := runPostWrite(ctx, conn.runner, srv.Name, srv.PostWrite, 1)
+			result.Commands = commands
+			recordError(err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -224,47 +225,6 @@ func (c *syncConnection) syncPair(ctx context.Context, pair config.Pair, opts Sy
 
 func remotePairFailure(pair config.Pair, err error) (*report.FileResult, error) {
 	return &report.FileResult{Source: pair.Source, Target: pair.Target, Error: &report.ErrorInfo{Code: 3, Message: err.Error()}}, withCode(3, err)
-}
-
-func runsPostWrite(post config.PostWrite, changed bool) bool {
-	switch post.Run {
-	case "always":
-		return true
-	case "on_change":
-		return changed
-	default:
-		return false
-	}
-}
-
-func runPostWrite(ctx context.Context, runner Runner, post config.PostWrite, from int, server *report.ServerResult) error {
-	timeout := time.Duration(post.Timeout)
-	for i, command := range post.Commands[from-1:] {
-		start := time.Now()
-		result, err := runner.Run(ctx, command, timeout)
-		entry := report.Command{
-			Command:    command,
-			ExitCode:   result.ExitCode,
-			Stdout:     result.Stdout,
-			Stderr:     result.Stderr,
-			DurationMS: time.Since(start).Milliseconds(),
-		}
-		if err != nil {
-			entry.Error = err.Error()
-		}
-		server.Commands = append(server.Commands, entry)
-		if err != nil || result.ExitCode != 0 {
-			return withCode(5, fmt.Errorf("server %s, post_write command %d: %w", server.Name, from+i, commandError(command, result, err)))
-		}
-	}
-	return nil
-}
-
-func commandError(command string, result sshclient.CommandResult, err error) error {
-	if err != nil {
-		return fmt.Errorf("%q: %w", command, err)
-	}
-	return fmt.Errorf("%q: exit %d: %s", command, result.ExitCode, strings.TrimSpace(result.Stderr))
 }
 
 func checkForUpdate(ctx context.Context, opts SyncOptions, cfg *config.Config, rep *report.Report) {

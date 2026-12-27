@@ -21,7 +21,7 @@ import (
 func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, stdout, stderr io.Writer) int {
 	execPath, err := d.resolveExecutable()
 	if err != nil {
-		return uninstallFailure(cli, stdout, stderr, 1, "domsync: "+err.Error())
+		return writeCommandFailure(cli, stdout, stderr, 1, "domsync: "+err.Error())
 	}
 	cacheDir, err := d.userCacheDir()
 	if err != nil {
@@ -34,7 +34,7 @@ func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, st
 	removed := []string{}
 	if command != nil {
 		if err := d.verifyOwner(ctx, kind, execPath); err != nil {
-			return uninstallFailure(cli, stdout, stderr, 4, "domsync: "+err.Error())
+			return writeCommandFailure(cli, stdout, stderr, 4, "domsync: "+err.Error())
 		}
 	}
 	if cli.DryRun {
@@ -47,11 +47,11 @@ func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, st
 	}
 	if cli.Uninstall == nil || !cli.Uninstall.Yes {
 		if !d.isTerminal(stdin) {
-			return uninstallFailure(cli, stdout, stderr, 4, "domsync: удаление без вопроса требует --yes")
+			return writeCommandFailure(cli, stdout, stderr, 4, "domsync: удаление без вопроса требует --yes")
 		}
 		fmt.Fprint(stderr, "Удалить domsync и созданные им файлы? [y/N] ")
 		if !confirmedByUser(stdin) {
-			return uninstallFailure(cli, stdout, stderr, 4, "domsync: удаление отменено")
+			return writeCommandFailure(cli, stdout, stderr, 4, "domsync: удаление отменено")
 		}
 	}
 
@@ -59,7 +59,7 @@ func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, st
 	case update.InstallBrew, update.InstallNPM:
 		if manualNPM {
 			_, _ = uninstallCache(cacheDir, false)
-			return uninstallFailure(cli, stdout, stderr, 4,
+			return writeCommandFailure(cli, stdout, stderr, 4,
 				"domsync: запущенный пакет нельзя удалить в Windows; выполните: "+strings.Join(command, " "))
 		}
 		packageOutput := stdout
@@ -69,10 +69,10 @@ func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, st
 		if err := d.runExternal(ctx, packageOutput, stderr, command[0], command[1:]...); err != nil {
 			if errors.Is(err, exec.ErrNotFound) {
 				_, _ = uninstallCache(cacheDir, false)
-				return uninstallFailure(cli, stdout, stderr, 4,
+				return writeCommandFailure(cli, stdout, stderr, 4,
 					"domsync: не найден "+command[0]+"; удалите вручную: "+strings.Join(command, " "))
 			}
-			return uninstallFailure(cli, stdout, stderr, 1, "domsync: "+err.Error())
+			return writeCommandFailure(cli, stdout, stderr, 1, "domsync: "+err.Error())
 		}
 		if _, err := os.Lstat(execPath); errors.Is(err, fs.ErrNotExist) {
 			removed = append(removed, execPath)
@@ -81,7 +81,7 @@ func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, st
 		if err := os.Remove(execPath); err == nil {
 			removed = append(removed, execPath)
 		} else if !errors.Is(err, fs.ErrNotExist) {
-			return uninstallFailure(cli, stdout, stderr, 1, "domsync: "+execPath+": "+err.Error())
+			return writeCommandFailure(cli, stdout, stderr, 1, "domsync: "+execPath+": "+err.Error())
 		}
 	}
 	return finishUninstall(cli, stdout, stderr, removed, cacheDir)
@@ -90,7 +90,7 @@ func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, st
 func finishUninstall(cli CLI, stdout, stderr io.Writer, removed []string, cacheDir string) int {
 	cached, err := uninstallCache(cacheDir, cli.DryRun)
 	if err != nil {
-		return uninstallFailure(cli, stdout, stderr, 1, "domsync: кэш не удалён: "+err.Error())
+		return writeCommandFailure(cli, stdout, stderr, 1, "domsync: кэш не удалён: "+err.Error())
 	}
 	return uninstallSuccess(cli, stdout, stderr, append(removed, cached...), cli.DryRun)
 }
@@ -214,11 +214,7 @@ func uninstallSuccess(cli CLI, stdout, stderr io.Writer, removed []string, dryRu
 			Warnings: []string{},
 			Removed:  removed,
 		}
-		if err := report.JSON(stdout, rep); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 0
+		return writeJSONResult(stdout, stderr, rep)
 	}
 	if dryRun {
 		fmt.Fprintln(stdout, "Будут удалены:")
@@ -229,16 +225,6 @@ func uninstallSuccess(cli CLI, stdout, stderr io.Writer, removed []string, dryRu
 		fmt.Fprintf(stdout, "  %s\n", path)
 	}
 	return 0
-}
-
-func uninstallFailure(cli CLI, stdout, stderr io.Writer, code int, message string) int {
-	fmt.Fprintln(stderr, message)
-	if cli.JSON {
-		if err := report.JSON(stdout, report.Failure(code, errors.New(message))); err != nil {
-			fmt.Fprintln(stderr, err)
-		}
-	}
-	return code
 }
 
 func (d commands) verifyOwner(ctx context.Context, kind update.InstallKind, executable string) error {

@@ -1,28 +1,26 @@
-package app
+package localfile
 
 import (
 	"crypto/rand"
 	"io/fs"
 	"os"
 	"path/filepath"
-
-	"github.com/neiromaster/domsync/internal/localfile"
 )
 
-type stagedLocal struct {
+type StagedWrite struct {
 	root         *os.Root
 	name, target string
 }
 
-func stageLocal(identity localfile.Identity, data []byte) (_ *stagedLocal, err error) {
-	root, err := identity.OpenDirectory()
+func (id Identity) StageWrite(data []byte) (_ *StagedWrite, err error) {
+	root, err := id.openDirectory()
 	if err != nil {
 		return nil, err
 	}
-	stage := &stagedLocal{root: root, target: filepath.Base(identity.Destination())}
+	stage := &StagedWrite{root: root, target: filepath.Base(id.destination)}
 	defer func() {
 		if err != nil {
-			stage.cleanup()
+			stage.Cleanup()
 		}
 	}()
 
@@ -37,7 +35,7 @@ func stageLocal(identity localfile.Identity, data []byte) (_ *stagedLocal, err e
 		return nil, err
 	}
 	mode := fs.FileMode(0o644)
-	if info := identity.FileInfo(); info != nil {
+	if info := id.fileInfo; info != nil {
 		mode = info.Mode().Perm()
 	}
 	if err := tmp.Chmod(mode); err != nil {
@@ -52,17 +50,33 @@ func stageLocal(identity localfile.Identity, data []byte) (_ *stagedLocal, err e
 	return stage, nil
 }
 
-func (s *stagedLocal) cleanup() {
+func (s *StagedWrite) Cleanup() {
 	if s.name != "" {
 		_ = s.root.Remove(s.name)
 	}
 	_ = s.root.Close()
 }
 
-func (s *stagedLocal) commit() error {
+func (s *StagedWrite) Commit() error {
 	if err := s.root.Rename(s.name, s.target); err != nil {
 		return err
 	}
 	s.name = ""
 	return nil
+}
+
+func (id Identity) openDirectory() (*os.Root, error) {
+	root, err := os.OpenRoot(filepath.Dir(id.destination))
+	if err != nil {
+		return nil, err
+	}
+	info, err := root.Stat(".")
+	if err == nil && !os.SameFile(id.directoryInfo, info) {
+		err = id.changed()
+	}
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	return root, nil
 }

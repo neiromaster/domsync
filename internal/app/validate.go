@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 
@@ -35,23 +34,19 @@ type validateFile struct {
 func runValidate(cli CLI, stdout, stderr io.Writer) int {
 	res, err := validate(cli.Config)
 	if err != nil {
-		code := ExitCode(err)
+		code, message := ExitCode(err), err.Error()
+		var payload any
 		if cli.JSON {
-			failure := &validateOutput{
+			payload = &validateOutput{
 				Servers: []validateServer{},
-				Error:   &report.ErrorInfo{Code: code, Message: err.Error()},
-			}
-			if encErr := writeValidateJSON(stdout, failure); encErr != nil {
-				fmt.Fprintln(stderr, encErr)
+				Error:   &report.ErrorInfo{Code: code, Message: message},
 			}
 		}
-		fmt.Fprintln(stderr, "domsync:", err)
-		return code
+		return emitCommandFailure(stdout, stderr, code, "domsync: "+message, payload, true)
 	}
 	if cli.JSON {
-		if err := writeValidateJSON(stdout, res); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
+		if code := writeJSONResult(stdout, stderr, res); code != 0 {
+			return code
 		}
 		return res.failureCode()
 	}
@@ -171,10 +166,4 @@ func localCounts(file *domainlist.LocalFile) (total, sections int) {
 	}
 	total += len(file.Flat)
 	return total, sections
-}
-
-func writeValidateJSON(w io.Writer, res *validateOutput) error {
-	encoder := json.NewEncoder(w)
-	encoder.SetEscapeHTML(false)
-	return encoder.Encode(res)
 }
