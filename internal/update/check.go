@@ -1,6 +1,7 @@
 package update
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -33,6 +34,23 @@ type cacheEntry struct {
 	Tag  string `json:"tag"`
 }
 
+const CacheFileName = "update.json"
+
+// IsCanonicalCache recognizes the exact JSON encoding written by saveCache.
+func IsCanonicalCache(r io.Reader) bool {
+	const maxCacheSize = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(r, maxCacheSize+1))
+	if err != nil || len(data) > maxCacheSize {
+		return false
+	}
+	var entry cacheEntry
+	if err := json.Unmarshal(data, &entry); err != nil || entry.Tag == "" {
+		return false
+	}
+	encoded, err := json.Marshal(entry)
+	return err == nil && bytes.Equal(data, encoded)
+}
+
 var defaultClient = &http.Client{Timeout: 2 * time.Second}
 
 func CacheDir() (string, error) {
@@ -50,7 +68,7 @@ func NewChecker() *Checker {
 		Client:  defaultClient,
 	}
 	if dir, err := CacheDir(); err == nil {
-		c.CachePath = filepath.Join(dir, "update.json")
+		c.CachePath = filepath.Join(dir, CacheFileName)
 	}
 	return c
 }

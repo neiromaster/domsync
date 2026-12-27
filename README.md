@@ -171,7 +171,7 @@ Each local list, provider and rendered snapshot is limited to 10 MiB. The same l
 
 If the connection drops during file sync, domsync can reconnect once per server entry for remaining pairs or pending post-write commands. It rechecks all shared remote targets and backups on the new connection. If it cannot reconnect or resolve every path, it stops work on that server; unrelated servers still run unless the sync is canceled. An interrupted upload may already have changed the provider: domsync reports it as unverified, does not replay it, and leaves confirmed writes in place. A failed post-write command is never replayed automatically.
 
-Before writing, domsync rechecks both files. It checks the provider again after upload and the local file just before replacement. If an edit is detected, that pair stops. A completed provider write stays in place if a later local write fails. The checks cannot exclude changes between the last check and rename. Avoid simultaneous edits by other tools.
+Before writing, domsync rechecks both files. It checks the provider again after upload and the local source and staged snapshot just before replacement. If an edit is detected, that pair stops. A completed provider write stays in place if a later local write fails. The checks cannot exclude changes between the last check and rename. Avoid simultaneous edits by other tools.
 
 ### Provider file validation
 
@@ -309,7 +309,7 @@ So update those installs with `brew upgrade --cask domsync` or `npm i -g @domsyn
 
 ## Uninstall
 
-`domsync uninstall` removes the binary and the update cache file (`os.UserCacheDir()/domsync/update.json`). It removes the cache directory only if it is empty, does not follow a symlink at that directory, and leaves other files there alone.
+`domsync uninstall` removes the binary and, if recognized, the update cache at `os.UserCacheDir()/domsync/update.json`. Uninstall and its dry run leave `update.json` alone if it is not in domsync's cache format, overlaps a path in the discovered config (including a parked server's files), or the selected config is invalid or unreadable. No config or SSH credentials are needed to uninstall. The cache directory is removed only if it is empty; symlinks and unrelated files are left alone.
 
 ```sh
 domsync uninstall             # asks: Удалить domsync и созданные им файлы? [y/N]

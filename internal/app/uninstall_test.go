@@ -52,7 +52,8 @@ func newUninstallEnv(t *testing.T, kind update.InstallKind, goos string) *uninst
 	if err := os.MkdirAll(env.cache, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(env.cache, "update.json"), []byte("{}"), 0o600); err != nil {
+	t.Setenv("DOMSYNC_CONFIG", "")
+	if err := os.WriteFile(filepath.Join(env.cache, "update.json"), []byte(`{"etag":"\"abc\"","tag":"v1.2.3"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -276,6 +277,65 @@ func TestRunUninstallKeepsUnrelatedCacheFiles(t *testing.T) {
 				t.Error("owned files did not match preview/uninstall mode")
 			}
 			assertUninstallRemoved(t, out, env.binary, cached)
+		})
+	}
+}
+
+func TestRunUninstallChecksUpdateJSONOwnership(t *testing.T) {
+	const parked = `version: 2
+servers:
+  - name: parked
+    enabled: false
+    host: router.example
+    user: root
+    known_hosts: missing_known_hosts
+    files:
+      - source: cache/domsync/update.json
+        target: /etc/domains.txt
+`
+	for _, tc := range []struct {
+		name, data, config string
+		remove             bool
+	}{
+		{name: "domain list", data: "[example]\nexample.org\n"},
+		{name: "empty object", data: `{}`},
+		{name: "noncanonical", data: `{"tag":"v1.2.3","etag":""}`},
+		{name: "oversized", data: `{"etag":"` + strings.Repeat("x", 64<<10) + `","tag":"v1.2.3"}`},
+		{name: "parked source", config: parked},
+		{name: "invalid explicit config", config: "version: invalid\n"},
+		{name: "owned cache", config: strings.Replace(parked, "cache/domsync/update.json", "domains.txt", 1), remove: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newUninstallEnv(t, update.InstallStandalone, "darwin")
+			cached := filepath.Join(env.cache, "update.json")
+			if tc.data != "" {
+				writeTestFile(t, cached, tc.data)
+			}
+			want := string(mustRead(t, cached))
+			configPath := ""
+			if tc.config != "" {
+				configPath = filepath.Join(filepath.Dir(env.binary), "custom.yaml")
+				writeTestFile(t, configPath, tc.config)
+			}
+			wantRemoved := []string{env.binary}
+			if tc.remove {
+				wantRemoved = append(wantRemoved, cached, env.cache)
+			}
+			for _, dryRun := range []bool{true, false} {
+				var out, stderr bytes.Buffer
+				cli := CLI{Config: configPath, DryRun: dryRun, JSON: true, Uninstall: &UninstallCmd{Yes: true}}
+				if code := env.runUninstall(t.Context(), cli, strings.NewReader(""), &out, &stderr); code != 0 {
+					t.Fatalf("dry run %v: code=%d err=%q", dryRun, code, stderr.String())
+				}
+				assertUninstallRemoved(t, &out, wantRemoved...)
+				if tc.remove && !dryRun {
+					if env.exists(cached) || env.exists(env.cache) {
+						t.Fatal("owned cache was not removed")
+					}
+				} else if got := string(mustRead(t, cached)); got != want {
+					t.Fatalf("dry run %v: update.json contents changed", dryRun)
+				}
+			}
 		})
 	}
 }

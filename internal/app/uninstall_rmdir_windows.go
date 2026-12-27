@@ -2,27 +2,41 @@ package app
 
 import (
 	"errors"
+	"os"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func unlinkCacheDirectory(parent uintptr, name string) error {
+func openCacheEntry(dir *os.File, name string) (*os.File, error) {
+	handle, err := openCacheAt(dir.Fd(), name, windows.FILE_GENERIC_READ, windows.FILE_NON_DIRECTORY_FILE)
+	if err != nil {
+		return nil, cacheDirectoryWindowsError(err)
+	}
+	return os.NewFile(uintptr(handle), name), nil
+}
+
+func openCacheAt(parent uintptr, name string, access, options uint32) (windows.Handle, error) {
 	objectName, err := windows.NewNTUnicodeString(name)
 	if err != nil {
-		return err
+		return windows.InvalidHandle, err
 	}
 	attrs := windows.OBJECT_ATTRIBUTES{
 		RootDirectory: windows.Handle(parent),
 		ObjectName:    objectName,
 	}
 	attrs.Length = uint32(unsafe.Sizeof(attrs))
-	var dir windows.Handle
+	var handle windows.Handle
 	var status windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&dir, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, &attrs, &status, nil, 0,
+	err = windows.NtCreateFile(&handle, access, &attrs, &status, nil, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
-		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+		options|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+	return handle, err
+}
+
+func unlinkCacheDirectory(parent uintptr, name string) error {
+	dir, err := openCacheAt(parent, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_DIRECTORY_FILE)
 	if err != nil {
 		return cacheDirectoryWindowsError(err)
 	}

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/neiromaster/domsync/internal/config"
 	"github.com/neiromaster/domsync/internal/report"
 	"github.com/neiromaster/domsync/internal/update"
 )
@@ -58,7 +59,7 @@ func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, st
 	switch kind {
 	case update.InstallBrew, update.InstallNPM:
 		if manualNPM {
-			_, _ = uninstallCache(cacheDir, false)
+			_, _ = uninstallCache(cacheDir, cli.Config, false)
 			return writeCommandFailure(cli, stdout, stderr, 4,
 				"domsync: запущенный пакет нельзя удалить в Windows; выполните: "+strings.Join(command, " "))
 		}
@@ -68,7 +69,7 @@ func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, st
 		}
 		if err := d.runExternal(ctx, packageOutput, stderr, command[0], command[1:]...); err != nil {
 			if errors.Is(err, exec.ErrNotFound) {
-				_, _ = uninstallCache(cacheDir, false)
+				_, _ = uninstallCache(cacheDir, cli.Config, false)
 				return writeCommandFailure(cli, stdout, stderr, 4,
 					"domsync: не найден "+command[0]+"; удалите вручную: "+strings.Join(command, " "))
 			}
@@ -88,7 +89,7 @@ func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, st
 }
 
 func finishUninstall(cli CLI, stdout, stderr io.Writer, removed []string, cacheDir string) int {
-	cached, err := uninstallCache(cacheDir, cli.DryRun)
+	cached, err := uninstallCache(cacheDir, cli.Config, cli.DryRun)
 	if err != nil {
 		return writeCommandFailure(cli, stdout, stderr, 1, "domsync: кэш не удалён: "+err.Error())
 	}
@@ -106,7 +107,7 @@ func uninstallPackageCommand(kind update.InstallKind) []string {
 	}
 }
 
-func uninstallCache(cacheDir string, dryRun bool) ([]string, error) {
+func uninstallCache(cacheDir, configPath string, dryRun bool) ([]string, error) {
 	if cacheDir == "" {
 		return nil, nil
 	}
@@ -147,18 +148,20 @@ func uninstallCache(cacheDir string, dryRun bool) ([]string, error) {
 	var removed []string
 	empty := true
 	for _, entry := range entries {
-		if entry.Name() != "update.json" || !entry.Type().IsRegular() {
+		if entry.Name() != update.CacheFileName || !entry.Type().IsRegular() {
 			empty = false
 			continue
 		}
-		if !dryRun {
-			if err := cache.Remove(entry.Name()); errors.Is(err, fs.ErrNotExist) {
-				continue
-			} else if err != nil {
-				return nil, err
-			}
+		path := filepath.Join(cacheDir, entry.Name())
+		owned, err := uninstallCacheEntry(cache, path, configPath, dryRun)
+		if err != nil {
+			return nil, err
 		}
-		removed = append(removed, filepath.Join(cacheDir, entry.Name()))
+		if !owned {
+			empty = false
+			continue
+		}
+		removed = append(removed, path)
 	}
 	if !empty {
 		return removed, nil
@@ -178,6 +181,43 @@ func uninstallCache(cacheDir string, dryRun bool) ([]string, error) {
 		}
 	}
 	return append(removed, cacheDir), nil
+}
+
+func uninstallCacheEntry(cache *os.Root, path, configPath string, dryRun bool) (bool, error) {
+	name := filepath.Base(path)
+	before, err := cache.Lstat(name)
+	if err != nil || !before.Mode().IsRegular() || !config.CanRemoveCache(configPath, path) {
+		return false, nil
+	}
+	dir, err := cache.Open(".")
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = dir.Close() }()
+	file, err := openCacheEntry(dir, name)
+	if err != nil {
+		return false, nil
+	}
+	defer func() { _ = file.Close() }()
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(before, opened) || !update.IsCanonicalCache(file) {
+		return false, nil
+	}
+	current, err := cache.Lstat(name)
+	if err != nil || !os.SameFile(opened, current) || current.Mode() != opened.Mode() ||
+		current.Size() != opened.Size() || !current.ModTime().Equal(opened.ModTime()) {
+		return false, nil
+	}
+	if dryRun {
+		return true, nil
+	}
+	if err := cache.Remove(name); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func removeUninstallCacheDirectory(parent *os.Root, name string) error {

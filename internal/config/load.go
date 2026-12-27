@@ -16,6 +16,8 @@ const (
 	maxConfigSize = 1 << 20
 )
 
+var errConfigNotFound = errors.New("config not found: pass --config, set DOMSYNC_CONFIG, or create domsync.yaml")
+
 func Discover(explicit string) (string, error) {
 	if explicit != "" {
 		return filepath.Abs(explicit)
@@ -27,7 +29,7 @@ func Discover(explicit string) (string, error) {
 	if info, err := os.Stat(localName); err == nil && !info.IsDir() {
 		return filepath.Abs(localName)
 	}
-	return "", errors.New("config not found: pass --config, set DOMSYNC_CONFIG, or create domsync.yaml")
+	return "", errConfigNotFound
 }
 
 type validationMode uint8

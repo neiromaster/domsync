@@ -151,6 +151,20 @@ func (c *Config) CanUseCache(name string) bool {
 	return cache.info == nil || cache.info.Mode().IsRegular()
 }
 
+// CanRemoveCache checks configured paths without requiring a config or SSH credentials.
+func CanRemoveCache(explicit, name string) bool {
+	path, err := Discover(explicit)
+	if err != nil {
+		return errors.Is(err, errConfigNotFound)
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	cfg, err := loadShape(path, validationScope{mode: retryPreviewValidation})
+	return err == nil && cfg.validatePaths(retryValidation) == nil && cfg.CanUseCache(name)
+}
+
 // During a retry only the run lock is writable. Parked and unused files
 // reserve their paths without having to exist on this machine.
 func (c *Config) validatePaths(mode validationMode) error {
