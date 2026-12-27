@@ -9,6 +9,9 @@ permissions:
   contents: read
 jobs:
   goreleaser:
+    outputs:
+      cask: ${{ steps.delivery.outputs.cask }}
+      manifest: ${{ steps.delivery.outputs.manifest }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -44,13 +47,40 @@ jobs:
           args: release --clean --release-notes ${{ runner.temp }}/CHANGELOG.latest.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
             dist/*.tar.gz
             dist/*.zip
             dist/checksums.txt
+      - name: Record release inputs
+        id: delivery
+        run: |
+          echo "manifest=$(sha256sum dist/checksums.txt | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "cask=$(base64 -w0 dist/homebrew/Casks/domsync.rb)" >> "$GITHUB_OUTPUT"
+  homebrew:
+    needs: goreleaser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: neiromaster/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      - name: Publish the generated cask
+        env:
+          CASK: ${{ needs.goreleaser.outputs.cask }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -n "$CASK"
+          test "$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)" = "$GITHUB_REF_NAME"
+          printf '%s' "$CASK" | base64 --decode > Casks/domsync.rb
+          ruby -c Casks/domsync.rb
+          git add Casks/domsync.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: update domsync to $GITHUB_REF_NAME"
+          git push
   npm:
     needs: goreleaser
     runs-on: ubuntu-latest
@@ -68,4 +98,5 @@ jobs:
           test "$(npm --version)" = "11.5.1"
       - run: ./.github/scripts/publish-npm.sh
         env:
+          MANIFEST_SHA256: ${{ needs.goreleaser.outputs.manifest }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

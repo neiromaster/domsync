@@ -25,6 +25,7 @@ var (
 )
 
 const (
+	MaxFileSize        = 10 << 20
 	defaultDialTimeout = 10 * time.Second
 	fileTimeout        = 60 * time.Second
 	keepaliveInterval  = 15 * time.Second
@@ -108,7 +109,7 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 }
 
 func authMethods(ctx context.Context, opts Options) ([]ssh.AuthMethod, net.Conn, error) {
-	var methods []ssh.AuthMethod
+	var keys []ssh.Signer
 	var keyErr error
 	if opts.KeyPath != "" {
 		key, err := loadKey(opts)
@@ -118,30 +119,38 @@ func authMethods(ctx context.Context, opts Options) ([]ssh.AuthMethod, net.Conn,
 			}
 			keyErr = err
 		} else {
-			methods = append(methods, ssh.PublicKeys(key))
+			keys = append(keys, key)
 		}
 	}
 	var agentConn net.Conn
 	var agentErr error
 	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
-		conn, err := (&net.Dialer{}).DialContext(ctx, "unix", sock) //nolint:gosec // SSH_AUTH_SOCK is the user's own agent socket
+		timeout := opts.Timeout
+		if timeout <= 0 {
+			timeout = defaultDialTimeout
+		}
+		conn, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "unix", sock) //nolint:gosec // SSH_AUTH_SOCK is the user's own agent socket
 		if err != nil {
 			agentErr = err
 		} else {
 			agentConn = conn
-			methods = append(methods, ssh.PublicKeysCallback(agent.NewClient(conn).Signers))
+			_ = conn.SetDeadline(time.Now().Add(timeout))
+			signers, err := agent.NewClient(conn).Signers()
+			agentErr = err
+			keys = append(keys, signers...)
 		}
 	}
-	if len(methods) == 0 {
+	if len(keys) == 0 {
+		closeConn(agentConn)
 		if keyErr != nil {
-			return nil, agentConn, fmt.Errorf("%w; configure a passphrase or load it into ssh-agent", keyErr)
+			return nil, nil, fmt.Errorf("%w; configure a passphrase or load it into ssh-agent", keyErr)
 		}
 		if agentErr != nil {
-			return nil, agentConn, fmt.Errorf("no ssh authentication method configured: ssh agent: %w", agentErr)
+			return nil, nil, fmt.Errorf("no ssh authentication method configured: ssh agent: %w", agentErr)
 		}
-		return nil, agentConn, errors.New("no ssh authentication method configured")
+		return nil, nil, errors.New("no ssh authentication method configured")
 	}
-	return methods, agentConn, nil
+	return []ssh.AuthMethod{ssh.PublicKeys(keys...)}, agentConn, nil
 }
 
 func hostKeyCallback(opts Options) (ssh.HostKeyCallback, error) {
@@ -235,8 +244,16 @@ func (c *Client) Close() error {
 func (c *Client) ReadFile(ctx context.Context, path string) ([]byte, error) {
 	ctx, cancel := withFileTimeout(ctx)
 	defer cancel()
-	quoted := shellQuote(path)
-	result, err := c.Run(ctx, "if [ -f "+quoted+" ]; then cat "+quoted+"; else exit "+strconv.Itoa(notExistExitCode)+"; fi", 0)
+	command := fmt.Sprintf(`path=%s
+if [ -f "$path" ]; then
+  cat "$path"
+elif [ -e "$path" ] || [ -L "$path" ]; then
+  echo "not a regular file" >&2
+  exit 1
+else
+  exit %d
+fi`, shellQuote(path), notExistExitCode)
+	result, err := c.Run(ctx, command, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -259,44 +276,71 @@ func (c *Client) runWithStdin(ctx context.Context, command string, stdin io.Read
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	if err := ctx.Err(); err != nil {
+		return CommandResult{}, err
+	}
+	// SSH has no per-channel deadlines. Closing the transport also interrupts
+	// channel creation and the exec acknowledgement before Wait starts.
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
 	session, err := c.conn.NewSession()
 	if err != nil {
+		if ctx.Err() != nil {
+			return CommandResult{}, ctx.Err()
+		}
 		return CommandResult{}, fmt.Errorf("open session: %w", err)
 	}
 	defer func() { _ = session.Close() }()
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr limitedOutput
 	session.Stdout = &stdout
 	session.Stderr = &stderr
 	session.Stdin = stdin
-	if err := session.Start(command); err != nil {
-		return CommandResult{}, fmt.Errorf("start command: %w", err)
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- session.Wait()
-	}()
-	select {
-	case waitErr := <-done:
-		result := CommandResult{Stdout: stdout.String(), Stderr: stderr.String()}
-		if waitErr == nil {
-			return result, nil
-		}
-		var exitErr *ssh.ExitError
-		if errors.As(waitErr, &exitErr) {
-			result.ExitCode = exitErr.ExitStatus()
-			return result, nil
-		}
-		return result, fmt.Errorf("wait for command: %w", waitErr)
-	case <-ctx.Done():
-		_ = session.Signal(ssh.SIGKILL)
-		_ = session.Close()
+	err = session.Run(command)
+	if ctx.Err() != nil {
 		return CommandResult{}, ctx.Err()
 	}
+	if stdout.overflow || stderr.overflow {
+		return CommandResult{}, fmt.Errorf("SSH output exceeds %d bytes", MaxFileSize)
+	}
+	result := CommandResult{Stdout: stdout.buf.String(), Stderr: stderr.buf.String()}
+	if err == nil {
+		return result, nil
+	}
+	var exitErr *ssh.ExitError
+	if errors.As(err, &exitErr) {
+		result.ExitCode = exitErr.ExitStatus()
+		return result, nil
+	}
+	return result, fmt.Errorf("run command: %w", err)
+}
+
+type limitedOutput struct {
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (o *limitedOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	if remaining := MaxFileSize - o.buf.Len(); n > remaining {
+		o.overflow = true
+		p = p[:remaining]
+	}
+	_, _ = o.buf.Write(p)
+	return n, nil
 }
 
 func withFileTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
-	if _, ok := ctx.Deadline(); ok {
-		return ctx, func() {}
-	}
 	return context.WithTimeout(ctx, fileTimeout)
+}
+
+func (c *Client) ResolvePath(ctx context.Context, path string) (string, error) {
+	result, err := c.Run(ctx, resolveScript+"resolve "+shellQuote(path), fileTimeout)
+	if err != nil {
+		return "", err
+	}
+	real := strings.TrimSuffix(result.Stdout, "\n")
+	if result.ExitCode != 0 || !strings.HasPrefix(real, "/") || strings.ContainsAny(real, "\r\n") {
+		return "", fmt.Errorf("cannot resolve remote path %q: %s", path, strings.TrimSpace(result.Stderr))
+	}
+	return real, nil
 }

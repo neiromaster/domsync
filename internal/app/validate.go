@@ -101,6 +101,9 @@ func validatePairResult(pair config.Pair) validateFile {
 	if err != nil {
 		return result.failed(withCode(2, err))
 	}
+	if err := local.Validate(); err != nil {
+		return result.failed(withCode(2, err))
+	}
 	result.Total, result.Sections = localCounts(local)
 	return result
 }
@@ -148,32 +151,14 @@ func writeValidateHuman(w io.Writer, res *validateOutput) {
 				continue
 			}
 			fmt.Fprintf(w, "  %s: %s, %s\n", file.Source,
-				validateCount(file.Total, "домен", "домена", "доменов"),
-				validateCount(file.Sections, "секция", "секции", "секций"))
+				report.Count(file.Total, "домен", "домена", "доменов"),
+				report.Count(file.Sections, "секция", "секции", "секций"))
 		}
 	}
 	total, sections := res.counts()
 	fmt.Fprintf(w, "domsync: %s, %s\n",
-		validateCount(total, "домен", "домена", "доменов"),
-		validateCount(sections, "секция", "секции", "секций"))
-}
-
-func validateCount(n int, one, few, many string) string {
-	return fmt.Sprintf("%d %s", n, validatePlural(n, one, few, many))
-}
-
-func validatePlural(n int, one, few, many string) string {
-	if n%100 >= 11 && n%100 <= 14 {
-		return many
-	}
-	switch n % 10 {
-	case 1:
-		return one
-	case 2, 3, 4:
-		return few
-	default:
-		return many
-	}
+		report.Count(total, "домен", "домена", "доменов"),
+		report.Count(sections, "секция", "секции", "секций"))
 }
 
 func localCounts(file *domainlist.LocalFile) (total, sections int) {

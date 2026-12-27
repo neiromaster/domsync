@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/neiromaster/domsync/internal/config"
+	"github.com/neiromaster/domsync/internal/sshclient"
 	"github.com/neiromaster/domsync/internal/testutil/sshtest"
 )
 
@@ -124,4 +127,56 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestSyncRemoteAlias(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	env := sshtest.Start(t)
+	dir := t.TempDir()
+	p := filepath.Join(dir, "target")
+	alias := filepath.Join(dir, "alias")
+	writeTestFile(t, p, "old.com\n")
+	if err := os.Symlink(p, alias); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dir, "domains.txt"), "new.com\n")
+	cfg := writeRunConfig(t, env, dir, p, "")
+	writeTestFile(t, cfg, string(mustRead(t, cfg))+"      - source: other.txt\n        target: "+alias+"\n")
+	var out, stderr bytes.Buffer
+	code := Run([]string{"--config", cfg, "--no-update-check"}, strings.NewReader(""), &out, &stderr)
+	if code != 3 || string(mustRead(t, p)) != "old.com\n" {
+		t.Fatalf("code=%d target=%q err=%s", code, mustRead(t, p), stderr.String())
+	}
+}
+
+type concurrentWriter struct {
+	*sshclient.Client
+}
+
+func (r concurrentWriter) WriteFileAtomic(ctx context.Context, p string, b []byte, o sshclient.WriteOptions) (sshclient.WriteResult, error) {
+	if err := os.WriteFile(p, []byte("edited.com\n"), 0600); err != nil {
+		return sshclient.WriteResult{}, err
+	}
+	return r.Client.WriteFileAtomic(ctx, p, b, o)
+}
+
+func TestRemoteConflictAtWrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	env := sshtest.Start(t)
+	dir := t.TempDir()
+	p := filepath.Join(dir, "target")
+	writeTestFile(t, p, "old.com\n")
+	writeTestFile(t, filepath.Join(dir, "domains.txt"), "new.com\n")
+	cfg := writeRunConfig(t, env, dir, p, "")
+	rep, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg}, func(ctx context.Context, s config.Server) (Runner, error) {
+		client, e := sshclient.Dial(ctx, sshclient.Options{Host: s.Host, Port: s.Port, User: s.User, KnownHosts: s.KnownHosts, KeyPath: s.SSHKey})
+		return concurrentWriter{client}, e
+	})
+	if ExitCode(err) != 3 || rep.Changed || string(mustRead(t, p)) != "edited.com\n" {
+		t.Fatalf("target=%q err=%v", mustRead(t, p), err)
+	}
 }

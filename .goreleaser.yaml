@@ -41,7 +41,7 @@ homebrew_casks:
     repository:
       owner: neiromaster
       name: homebrew-tap
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    skip_upload: true
     homepage: "https://github.com/neiromaster/domsync"
     description: "Sync a local domain list to an OpenClash rule-provider file"
     binaries: [domsync]

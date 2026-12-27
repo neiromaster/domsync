@@ -26,3 +26,9 @@ func TestAssetName(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestDetectNPMUnderBrew(t *testing.T) {
+	if DetectInstall("/opt/homebrew/lib/node_modules/@domsync/domsync/node_modules/@domsync/darwin-arm64/domsync") != InstallNPM {
+		t.Fatal("npm misclassified")
+	}
+}

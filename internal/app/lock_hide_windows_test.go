@@ -4,11 +4,12 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/neiromaster/domsync/internal/config"
 	"golang.org/x/sys/windows"
 )
 
 func TestAcquireRunLockHidesTheLockFile(t *testing.T) {
-	path := lockPath(filepath.Join(t.TempDir(), "domsync.yaml"))
+	path := config.LockPath(filepath.Join(t.TempDir(), "domsync.yaml"))
 	lock, err := acquireRunLock(path)
 	if err != nil {
 		t.Fatal(err)

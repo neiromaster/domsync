@@ -2,6 +2,7 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,40 +10,23 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
-	"runtime"
+	"path/filepath"
 	"strings"
 
 	"github.com/neiromaster/domsync/internal/report"
 	"github.com/neiromaster/domsync/internal/update"
-	"golang.org/x/term"
 )
 
-var (
-	resolveExecutable = update.ResolveExecutable
-	userCacheDir      = update.CacheDir
-	currentGOOS       = runtime.GOOS
-	isTerminal        = func(r io.Reader) bool {
-		file, ok := r.(*os.File)
-		return ok && term.IsTerminal(int(file.Fd()))
-	}
-	runExternal = func(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error {
-		command := exec.CommandContext(ctx, name, args...) //nolint:gosec // the command comes from a fixed table of package managers
-		command.Stdout = stdout
-		command.Stderr = stderr
-		return command.Run()
-	}
-)
-
-func runUninstall(ctx context.Context, cli CLI, stdin io.Reader, stdout, stderr io.Writer) int {
-	execPath, err := resolveExecutable()
+func (d commands) runUninstall(ctx context.Context, cli CLI, stdin io.Reader, stdout, stderr io.Writer) int {
+	execPath, err := d.resolveExecutable()
 	if err != nil {
 		return uninstallFailure(cli, stdout, stderr, 1, "domsync: "+err.Error())
 	}
-	cacheDir, err := userCacheDir()
+	cacheDir, err := d.userCacheDir()
 	if err != nil {
 		cacheDir = ""
 	}
-	kind := detectInstall(execPath)
+	kind := d.detectInstall(execPath)
 	command := uninstallPackageCommand(kind)
 
 	removed := []string{execPath}
@@ -50,11 +34,16 @@ func runUninstall(ctx context.Context, cli CLI, stdin io.Reader, stdout, stderr 
 		removed = append(removed, cacheDir)
 	}
 
+	if command != nil {
+		if err := d.verifyOwner(ctx, kind, execPath); err != nil {
+			return uninstallFailure(cli, stdout, stderr, 4, "domsync: "+err.Error())
+		}
+	}
 	if cli.DryRun {
 		return uninstallSuccess(cli, stdout, stderr, removed, true)
 	}
 	if cli.Uninstall == nil || !cli.Uninstall.Yes {
-		if !isTerminal(stdin) {
+		if !d.isTerminal(stdin) {
 			return uninstallFailure(cli, stdout, stderr, 4, "domsync: удаление без вопроса требует --yes")
 		}
 		fmt.Fprint(stderr, "Удалить domsync и созданные им файлы? [y/N] ")
@@ -65,7 +54,7 @@ func runUninstall(ctx context.Context, cli CLI, stdin io.Reader, stdout, stderr 
 
 	switch kind {
 	case update.InstallBrew, update.InstallNPM:
-		if kind == update.InstallNPM && currentGOOS == "windows" {
+		if kind == update.InstallNPM && d.currentGOOS == "windows" {
 			_ = removeCacheDir(cacheDir)
 			return uninstallFailure(cli, stdout, stderr, 4,
 				"domsync: запущенный пакет нельзя удалить в Windows; выполните: "+strings.Join(command, " "))
@@ -74,7 +63,7 @@ func runUninstall(ctx context.Context, cli CLI, stdin io.Reader, stdout, stderr 
 		if cli.JSON {
 			packageOutput = stderr
 		}
-		if err := runExternal(ctx, packageOutput, stderr, command[0], command[1:]...); err != nil {
+		if err := d.runExternal(ctx, packageOutput, stderr, command[0], command[1:]...); err != nil {
 			if errors.Is(err, exec.ErrNotFound) {
 				_ = removeCacheDir(cacheDir)
 				return uninstallFailure(cli, stdout, stderr, 4,
@@ -159,4 +148,38 @@ func uninstallFailure(cli CLI, stdout, stderr io.Writer, code int, message strin
 		}
 	}
 	return code
+}
+
+func (d commands) verifyOwner(ctx context.Context, kind update.InstallKind, executable string) error {
+	var out bytes.Buffer
+	query := []string{"npm", "root", "-g"}
+	if kind == update.InstallBrew {
+		query = []string{"brew", "--caskroom", "domsync"}
+	}
+	if err := d.runExternal(ctx, &out, io.Discard, query[0], query[1:]...); err != nil {
+		return fmt.Errorf("cannot verify %s installation: %w", query[0], err)
+	}
+	root := strings.TrimSpace(out.String())
+	if !filepath.IsAbs(root) {
+		return fmt.Errorf("invalid %s installation root %q", query[0], root)
+	}
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(root, executable)
+	if err != nil {
+		return err
+	}
+	pattern := "@domsync/domsync/node_modules/@domsync/*/domsync"
+	if d.currentGOOS == "windows" {
+		pattern += ".exe"
+	}
+	if kind == update.InstallBrew {
+		pattern = "*/domsync"
+	}
+	if ok, _ := filepath.Match(filepath.FromSlash(pattern), rel); !ok || !filepath.IsLocal(rel) {
+		return fmt.Errorf("%s does not own %s under %s, refusing automatic removal", query[0], executable, root)
+	}
+	return nil
 }

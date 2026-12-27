@@ -13,38 +13,35 @@ import (
 	"github.com/neiromaster/domsync/internal/version"
 )
 
-var (
-	detectInstall = update.DetectInstall
-	newChecker    = update.NewChecker
-	applyUpdate   = update.Apply
-)
-
 const (
 	updateBaseURL = "https://api.github.com"
 	updateRepo    = "neiromaster/domsync"
 )
 
-func runUpdate(ctx context.Context, cli CLI, stdout, stderr io.Writer) int {
-	execPath, err := update.ResolveExecutable()
+func (d commands) runUpdate(ctx context.Context, cli CLI, stdout, stderr io.Writer) int {
+	if cli.DryRun {
+		return updateFailure(cli, stdout, stderr, "domsync: --dry-run несовместим с update. Используйте domsync update --check")
+	}
+	execPath, err := d.resolveExecutable()
 	if err != nil {
 		return updateFailure(cli, stdout, stderr, "domsync: "+err.Error())
 	}
-	switch detectInstall(execPath) {
+	switch d.detectInstall(execPath) {
 	case update.InstallBrew:
 		return updateFailure(cli, stdout, stderr, "domsync установлен через Homebrew. Обновление: brew upgrade --cask domsync")
 	case update.InstallNPM:
 		return updateFailure(cli, stdout, stderr, "domsync установлен через npm. Обновление: npm i -g @domsync/domsync@latest")
 	}
 	if cli.Update != nil && cli.Update.Check {
-		return runUpdateCheck(ctx, cli, stdout, stderr)
+		return d.runUpdateCheck(ctx, cli, stdout, stderr)
 	}
-	return runUpdateApply(ctx, cli, execPath, stdout, stderr)
+	return d.runUpdateApply(ctx, cli, execPath, stdout, stderr)
 }
 
-func runUpdateCheck(ctx context.Context, cli CLI, stdout, stderr io.Writer) int {
+func (d commands) runUpdateCheck(ctx context.Context, cli CLI, stdout, stderr io.Writer) int {
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	info, err := newChecker().Check(checkCtx, version.Version)
+	info, err := d.newChecker().Check(checkCtx, version.Version)
 	if err != nil {
 		return updateFailure(cli, stdout, stderr, "domsync: "+err.Error())
 	}
@@ -64,8 +61,8 @@ func runUpdateCheck(ctx context.Context, cli CLI, stdout, stderr io.Writer) int 
 	return 0
 }
 
-func runUpdateApply(ctx context.Context, cli CLI, execPath string, stdout, stderr io.Writer) int {
-	tag, err := applyUpdate(ctx, update.ApplyOptions{
+func (d commands) runUpdateApply(ctx context.Context, cli CLI, execPath string, stdout, stderr io.Writer) int {
+	tag, err := d.applyUpdate(ctx, update.ApplyOptions{
 		BaseURL: updateBaseURL,
 		Repo:    updateRepo,
 		Current: version.Version,
@@ -82,6 +79,10 @@ func runUpdateApply(ctx context.Context, cli CLI, execPath string, stdout, stder
 			Latest:    tag,
 			Available: false,
 		})
+	}
+	if tag == version.Version {
+		fmt.Fprintln(stdout, "Обновлений нет")
+		return 0
 	}
 	fmt.Fprintf(stdout, "domsync обновлён до %s\n", tag)
 	return 0

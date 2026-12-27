@@ -125,3 +125,12 @@ func TestRunJSONReportsLogFailureAtTopLevel(t *testing.T) {
 		t.Fatalf("servers = %+v in %s", doc.Servers, out.String())
 	}
 }
+
+func TestQuietFailureOnlyPrintsErrors(t *testing.T) {
+	cfg, _ := setupOne(t, "invalid entry\n", "")
+	var out, stderr bytes.Buffer
+	code := Run([]string{"--quiet", "--config", cfg, "--no-update-check"}, strings.NewReader(""), &out, &stderr)
+	if code != 3 || strings.Contains(stderr.String(), "router (") || strings.Count(strings.TrimSpace(stderr.String()), "\n") != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+}

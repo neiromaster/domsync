@@ -16,6 +16,7 @@ import (
 )
 
 type uninstallEnv struct {
+	commands
 	binary string
 	cache  string
 	calls  []string
@@ -23,10 +24,26 @@ type uninstallEnv struct {
 
 func newUninstallEnv(t *testing.T, kind update.InstallKind, goos string) *uninstallEnv {
 	t.Helper()
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	env := &uninstallEnv{
-		binary: filepath.Join(dir, "domsync"),
-		cache:  filepath.Join(dir, "cache", "domsync"),
+		commands: defaultCommands(),
+		binary:   filepath.Join(dir, "domsync"),
+		cache:    filepath.Join(dir, "cache", "domsync"),
+	}
+	if kind == update.InstallBrew {
+		env.binary = filepath.Join(dir, "1.0", "domsync")
+	}
+	if kind == update.InstallNPM {
+		env.binary = filepath.Join(dir, "@domsync", "domsync", "node_modules", "@domsync", "darwin-arm64", "domsync")
+	}
+	if kind == update.InstallNPM && goos == "windows" {
+		env.binary += ".exe"
+	}
+	if err := os.MkdirAll(filepath.Dir(env.binary), 0o700); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(env.binary, []byte("x"), 0o700); err != nil {
 		t.Fatal(err)
@@ -38,19 +55,16 @@ func newUninstallEnv(t *testing.T, kind update.InstallKind, goos string) *uninst
 		t.Fatal(err)
 	}
 
-	oldResolve, oldDetect, oldCacheDir := resolveExecutable, detectInstall, userCacheDir
-	oldRun, oldTerminal, oldGOOS := runExternal, isTerminal, currentGOOS
-	t.Cleanup(func() {
-		resolveExecutable, detectInstall, userCacheDir = oldResolve, oldDetect, oldCacheDir
-		runExternal, isTerminal, currentGOOS = oldRun, oldTerminal, oldGOOS
-	})
-
-	resolveExecutable = func() (string, error) { return env.binary, nil }
-	detectInstall = func(string) update.InstallKind { return kind }
-	userCacheDir = func() (string, error) { return env.cache, nil }
-	isTerminal = func(io.Reader) bool { return true }
-	currentGOOS = goos
-	runExternal = func(_ context.Context, _, _ io.Writer, name string, args ...string) error {
+	env.resolveExecutable = func() (string, error) { return env.binary, nil }
+	env.detectInstall = func(string) update.InstallKind { return kind }
+	env.userCacheDir = func() (string, error) { return env.cache, nil }
+	env.isTerminal = func(io.Reader) bool { return true }
+	env.currentGOOS = goos
+	env.runExternal = func(_ context.Context, out, _ io.Writer, name string, args ...string) error {
+		if args[0] == "root" || args[0] == "--caskroom" {
+			_, err := io.WriteString(out, dir)
+			return err
+		}
 		env.calls = append(env.calls, name+" "+strings.Join(args, " "))
 		return nil
 	}
@@ -65,7 +79,7 @@ func (e *uninstallEnv) exists(path string) bool {
 func TestRunUninstallStandaloneRemovesBinaryAndCache(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallStandalone, "darwin")
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -83,7 +97,7 @@ func TestRunUninstallStandaloneRemovesBinaryAndCache(t *testing.T) {
 func TestRunUninstallCancelsOnEnter(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallStandalone, "darwin")
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{}}, strings.NewReader("\n"), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{}}, strings.NewReader("\n"), &out, &errOut)
 	if code != 4 {
 		t.Fatalf("code=%d", code)
 	}
@@ -98,7 +112,7 @@ func TestRunUninstallCancelsOnEnter(t *testing.T) {
 func TestRunUninstallConfirmsOnYes(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallStandalone, "darwin")
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{}}, strings.NewReader("y\n"), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{}}, strings.NewReader("y\n"), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -109,9 +123,9 @@ func TestRunUninstallConfirmsOnYes(t *testing.T) {
 
 func TestRunUninstallRequiresYesWithoutTerminal(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallStandalone, "darwin")
-	isTerminal = func(io.Reader) bool { return false }
+	env.isTerminal = func(io.Reader) bool { return false }
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{}}, strings.NewReader(""), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{}}, strings.NewReader(""), &out, &errOut)
 	if code != 4 {
 		t.Fatalf("code=%d", code)
 	}
@@ -126,7 +140,7 @@ func TestRunUninstallRequiresYesWithoutTerminal(t *testing.T) {
 func TestRunUninstallBrewRunsPackageManager(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallBrew, "darwin")
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -145,7 +159,7 @@ func TestRunUninstallBrewRunsPackageManager(t *testing.T) {
 func TestRunUninstallNPMRunsPackageManager(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallNPM, "darwin")
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -161,7 +175,7 @@ func TestRunUninstallNPMRunsPackageManager(t *testing.T) {
 func TestRunUninstallNPMOnWindowsPrintsCommand(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallNPM, "windows")
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
 	if code != 4 {
 		t.Fatalf("code=%d", code)
 	}
@@ -178,26 +192,23 @@ func TestRunUninstallNPMOnWindowsPrintsCommand(t *testing.T) {
 
 func TestRunUninstallStopsWhenPackageManagerMissing(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallBrew, "darwin")
-	runExternal = func(context.Context, io.Writer, io.Writer, string, ...string) error {
+	env.runExternal = func(context.Context, io.Writer, io.Writer, string, ...string) error {
 		return &exec.Error{Name: "brew", Err: exec.ErrNotFound}
 	}
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
 	if code != 4 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
-	if !strings.Contains(errOut.String(), "brew uninstall --cask --zap domsync") {
-		t.Fatalf("err=%q", errOut.String())
-	}
-	if env.exists(env.cache) {
-		t.Fatal("cache still exists")
+	if !env.exists(env.cache) || strings.Contains(errOut.String(), "brew uninstall") {
+		t.Fatalf("ambiguous owner: %s", errOut.String())
 	}
 }
 
 func TestRunUninstallDryRunKeepsEverything(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallStandalone, "darwin")
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{DryRun: true, Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{DryRun: true, Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -210,14 +221,18 @@ func TestRunUninstallDryRunKeepsEverything(t *testing.T) {
 }
 
 func TestRunUninstallJSONSendsPackageManagerOutputToStderr(t *testing.T) {
-	newUninstallEnv(t, update.InstallBrew, "darwin")
+	env := newUninstallEnv(t, update.InstallBrew, "darwin")
 	var forwarded io.Writer
-	runExternal = func(_ context.Context, out, _ io.Writer, _ string, _ ...string) error {
+	orig := env.runExternal
+	env.runExternal = func(_ context.Context, out, _ io.Writer, name string, args ...string) error {
+		if args[0] == "--caskroom" {
+			return orig(t.Context(), out, io.Discard, name, args...)
+		}
 		forwarded = out
 		return nil
 	}
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{JSON: true, Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{JSON: true, Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -229,7 +244,7 @@ func TestRunUninstallJSONSendsPackageManagerOutputToStderr(t *testing.T) {
 func TestRunUninstallJSONReportsRemoved(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallStandalone, "darwin")
 	var out, errOut bytes.Buffer
-	code := runUninstall(t.Context(), CLI{JSON: true, Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
+	code := env.runUninstall(t.Context(), CLI{JSON: true, Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -248,11 +263,23 @@ func TestRunUninstallJSONReportsRemoved(t *testing.T) {
 func TestRunDispatchesUninstall(t *testing.T) {
 	env := newUninstallEnv(t, update.InstallStandalone, "darwin")
 	var out, errOut bytes.Buffer
-	code := Run([]string{"uninstall", "--yes"}, strings.NewReader(""), &out, &errOut)
+	code := env.run([]string{"uninstall", "--yes"}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
 	if env.exists(env.binary) {
 		t.Fatal("binary still exists")
+	}
+}
+
+func TestUninstallRejectsDifferentRoot(t *testing.T) {
+	for _, osName := range []string{"darwin", "windows"} {
+		env := newUninstallEnv(t, update.InstallNPM, osName)
+		env.binary = filepath.Join(t.TempDir(), "node_modules", "@domsync", "darwin-arm64", "domsync")
+		var out, stderr bytes.Buffer
+		code := env.runUninstall(t.Context(), CLI{Uninstall: &UninstallCmd{Yes: true}}, strings.NewReader(""), &out, &stderr)
+		if code != 4 || len(env.calls) > 0 || !env.exists(env.cache) {
+			t.Fatalf("code=%d calls=%v", code, env.calls)
+		}
 	}
 }

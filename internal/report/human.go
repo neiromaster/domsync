@@ -15,12 +15,12 @@ func Human(w io.Writer, r *Report) {
 	}
 	if r.Changed {
 		fmt.Fprintf(w, "domsync: %s, %s\n",
-			count(r.Total, "домен", "домена", "доменов"),
-			count(r.Sections, "секция", "секции", "секций"))
+			Count(r.Total, "домен", "домена", "доменов"),
+			Count(r.Sections, "секция", "секции", "секций"))
 	} else if r.OK && r.Error == nil {
 		fmt.Fprintf(w, "domsync: изменений нет (%s, %s)\n",
-			count(r.Total, "домен", "домена", "доменов"),
-			count(r.Sections, "секция", "секции", "секций"))
+			Count(r.Total, "домен", "домена", "доменов"),
+			Count(r.Sections, "секция", "секции", "секций"))
 	}
 }
 
@@ -89,6 +89,9 @@ func writeFileDelta(w io.Writer, indent, label string, delta *FileDelta, local, 
 	}
 	skipped := dryRun || delta.Skipped
 	fmt.Fprintf(w, "%s%s: +%d −%d", indent, label, len(delta.Added), len(delta.Removed))
+	if delta.Unverified {
+		fmt.Fprint(w, ", запись не подтверждена")
+	}
 	if !local && delta.Written {
 		fmt.Fprint(w, ", записан")
 	}
@@ -104,7 +107,7 @@ func writeFileDelta(w io.Writer, indent, label string, delta *FileDelta, local, 
 	fmt.Fprintln(w)
 }
 
-func count(n int, one, few, many string) string {
+func Count(n int, one, few, many string) string {
 	return fmt.Sprintf("%d %s", n, plural(n, one, few, many))
 }
 

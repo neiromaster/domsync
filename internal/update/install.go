@@ -17,20 +17,17 @@ const (
 var brewMarkers = []string{
 	"/Caskroom/",
 	"/Cellar/",
-	"/opt/homebrew/",
-	"/usr/local/Cellar/",
-	"/home/linuxbrew/.linuxbrew/",
 }
 
 func DetectInstall(execPath string) InstallKind {
 	p := filepath.ToSlash(execPath)
+	if strings.Contains(p, "/node_modules/") {
+		return InstallNPM
+	}
 	for _, marker := range brewMarkers {
 		if strings.Contains(p, marker) {
 			return InstallBrew
 		}
-	}
-	if strings.Contains(p, "node_modules") {
-		return InstallNPM
 	}
 	return InstallStandalone
 }
