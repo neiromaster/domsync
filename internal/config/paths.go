@@ -26,79 +26,169 @@ type localPath struct {
 
 type localPaths []localPath
 
-func (paths localPaths) check(name, field string, writable bool) (localPath, error) {
-	info, err := os.Stat(name)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return localPath{}, fmt.Errorf("%s: %w", field, err)
-	}
-	resolved, err := filepath.EvalSymlinks(name)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return localPath{}, fmt.Errorf("%s: %w", field, err)
+type pathUse uint8
+
+const (
+	readPath pathUse = iota
+	writePath
+	reservedPath // unused in this operation, but must not be overwritten
+)
+
+// A cache write can create several missing directories. Resolve the closest
+// existing ancestor, then append the missing suffix to its physical path.
+func resolveLocalPath(name string, followDangling bool) (string, error) {
+	ancestor := name
+	for links := 0; links <= 40; {
+		resolved, err := filepath.EvalSymlinks(ancestor)
+		if err == nil {
+			if ancestor == name {
+				return resolved, nil
+			}
+			suffix, err := filepath.Rel(ancestor, name)
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(resolved, suffix), nil
 		}
-		if fi, e := os.Lstat(name); e == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return localPath{}, fmt.Errorf("%s: dangling symlink %q", field, name)
+		if !errors.Is(err, os.ErrNotExist) || ancestor == filepath.Dir(ancestor) {
+			return "", err
 		}
-		resolved = name
-		if dir, e := filepath.EvalSymlinks(filepath.Dir(name)); e == nil {
-			resolved = filepath.Join(dir, filepath.Base(name))
-		}
-	}
-	for _, prev := range paths {
-		if !prev.writable && !writable {
+		if dest, e := os.Readlink(ancestor); e == nil {
+			if !followDangling {
+				return "", fmt.Errorf("dangling symlink %q", ancestor)
+			}
+			if !filepath.IsAbs(dest) {
+				dest = filepath.Join(filepath.Dir(ancestor), dest)
+			}
+			suffix, err := filepath.Rel(ancestor, name)
+			if err != nil {
+				return "", err
+			}
+			name = filepath.Join(dest, suffix)
+			ancestor = name
+			links++
 			continue
 		}
-		if prev.name == resolved || ((runtime.GOOS == "windows" || runtime.GOOS == "darwin") && strings.EqualFold(prev.name, resolved)) || (prev.info != nil && info != nil && os.SameFile(prev.info, info)) {
+		ancestor = filepath.Dir(ancestor)
+	}
+	return "", fmt.Errorf("too many links resolving %q", name)
+}
+
+func (paths localPaths) check(name, field string, use pathUse) (localPath, error) {
+	optional := use == reservedPath
+	writable := use == writePath
+	info, err := os.Stat(name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !optional {
+		return localPath{}, fmt.Errorf("%s: %w", field, err)
+	}
+	resolved, err := resolveLocalPath(name, optional)
+	if err != nil {
+		if !optional {
+			return localPath{}, fmt.Errorf("%s: %w", field, err)
+		}
+		// Inaccessible files from an unused server still reserve their names.
+		resolved = name
+	}
+	candidate := localPath{resolved, field, info, writable}
+	for _, prev := range paths {
+		if !prev.writable && !candidate.writable {
+			continue
+		}
+		if prev.overlaps(candidate) {
 			return localPath{}, fmt.Errorf("%s %q conflicts with %s", field, name, prev.field)
 		}
 	}
-	return localPath{resolved, field, info, writable}, nil
+	return candidate, nil
 }
 
-// CanUseCache keeps optional update checks from overwriting a file reserved by the run.
-func (c *Config) CanUseCache(name string) bool {
-	if name == "" {
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func (p localPath) overlaps(other localPath) bool {
+	if samePath(p.name, other.name) {
+		return true
+	}
+	if p.info != nil && other.info != nil {
+		return os.SameFile(p.info, other.info)
+	}
+	return p.blocksParentOf(other) || other.blocksParentOf(p)
+}
+
+// An absent filename may also be a directory another path needs. In either
+// order, creating a file there or making directories for the cache would
+// prevent the other file from being created.
+func (p localPath) blocksParentOf(other localPath) bool {
+	if p.info != nil {
 		return false
 	}
-	_, err := c.paths.check(name, "update cache", true)
-	return err == nil
+	for dir := filepath.Dir(other.name); ; dir = filepath.Dir(dir) {
+		if samePath(p.name, dir) {
+			return true
+		}
+		if dir == filepath.Dir(dir) {
+			return false
+		}
+	}
 }
 
-func (c *Config) validatePaths() error {
+// CanUseCache keeps optional update checks from overwriting configured files.
+func (c *Config) CanUseCache(name string) bool {
+	if !filepath.IsAbs(name) {
+		return false
+	}
+	cache, err := c.paths.check(name, "update cache", writePath)
+	if err != nil {
+		return false
+	}
+	return cache.info == nil || cache.info.Mode().IsRegular()
+}
+
+// During a retry only the run lock is writable. Parked and unused files
+// reserve their paths without having to exist on this machine.
+func (c *Config) validatePaths(retry bool) error {
 	c.paths = nil
-	add := func(name, field string, writable bool) error {
-		if name == "" {
+	add := func(name, field string, use pathUse) error {
+		if name == "" || (use == reservedPath && !filepath.IsAbs(name)) {
 			return nil
 		}
-		p, err := c.paths.check(name, field, writable)
+		p, err := c.paths.check(name, field, use)
 		if err != nil {
 			return err
 		}
 		c.paths = append(c.paths, p)
 		return nil
 	}
-	if err := add(c.path, "config", false); err != nil {
+	if err := add(c.path, "config", readPath); err != nil {
 		return err
 	}
-	if err := add(LockPath(c.path), "lock", true); err != nil {
+	if err := add(LockPath(c.path), "lock", writePath); err != nil {
 		return err
 	}
-	if err := add(c.Logging.File, "logging.file", true); err != nil {
+	logUse := writePath
+	if retry {
+		logUse = reservedPath
+	}
+	if err := add(c.Logging.File, "logging.file", logUse); err != nil {
 		return err
 	}
 	for i, s := range c.Servers {
-		if !s.IsEnabled() {
-			continue
+		sshUse, sourceUse := readPath, writePath
+		if retry || !s.IsEnabled() {
+			sshUse, sourceUse = reservedPath, reservedPath
 		}
 		label := serverLabel(i, s)
-		if err := add(s.SSHKey, label+".ssh_key", false); err != nil {
+		if err := add(s.SSHKey, label+".ssh_key", sshUse); err != nil {
 			return err
 		}
-		if err := add(s.KnownHosts, label+".known_hosts", false); err != nil {
+		if err := add(s.KnownHosts, label+".known_hosts", sshUse); err != nil {
 			return err
 		}
 		for j, p := range s.Files {
-			if err := add(p.Source, fmt.Sprintf("%s.files[%d].source", label, j), true); err != nil {
+			if err := add(p.Source, fmt.Sprintf("%s.files[%d].source", label, j), sourceUse); err != nil {
 				return err
 			}
 		}

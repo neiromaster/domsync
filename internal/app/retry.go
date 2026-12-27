@@ -9,11 +9,11 @@ import (
 )
 
 func retryPostWrite(ctx context.Context, cli CLI, dial func(context.Context, config.Server) (Runner, error)) (*report.Report, error) {
-	cfg, err := config.Load(cli.Config)
+	cmd := cli.RetryPostWrite
+	cfg, err := config.LoadForRetry(cli.Config, cmd.Server, cli.DryRun)
 	if err != nil {
 		return nil, err
 	}
-	cmd := cli.RetryPostWrite
 	for _, srv := range cfg.Servers {
 		if srv.Name != cmd.Server {
 			continue

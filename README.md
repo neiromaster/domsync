@@ -217,7 +217,7 @@ File (pair) keys:
 
 Two pairs may not share a `source` (resolved absolute path): both would rewrite it, so the config is rejected naming both positions. Enabled entries with the same SSH host (case-insensitive), port and user share one set of target and backup paths, even when their server names differ. Distinct servers can use the same path. Use consistent connection settings for a shared filesystem. Different DNS aliases or SSH users can still refer to the same files. Relative paths resolve against the config file's directory and `~` expands to your home, as described in Quick start.
 
-Keep the log, lock and enabled sources separate from each other, the config and SSH files. Checks include local file identities and symlinked parents. On macOS and Windows the path comparison also ignores case. Use clean absolute provider paths without dot segments or repeated slashes. The backup suffix cannot contain a slash. Sync checks resolved remote paths before writing, including links between a single target and its own backup. Section names in `other_section` cannot have surrounding whitespace.
+Keep the log, lock and enabled sources separate from each other, the config and SSH files. Checks include local file identities and symlinked parents. A writable filename cannot also be a directory needed by another configured file, even if neither exists yet. On macOS and Windows the path comparison also ignores case. Use clean absolute provider paths without dot segments or repeated slashes. The backup suffix cannot contain a slash. Sync checks resolved remote paths before writing, including links between a single target and its own backup. Both sync and its preview reject an enabled backup path that is a symbolic link, a directory or another non-regular file. Section names in `other_section` cannot have surrounding whitespace.
 
 The `post_write.run` setting accepts these values.
 
@@ -234,9 +234,9 @@ domsync --dry-run retry-post-write router --from=2
 domsync retry-post-write router --from=2
 ```
 
-This uses the current configuration and runs commands from the indicated position through the end, stopping on failure. Numbering starts at 1 and omitting `--from` runs the entire list. It does not keep a retry history or sync any files. Only the selected server is contacted. A preview needs no SSH connection. Disabled servers, `run: never`, empty lists and out-of-range positions are rejected.
+This uses the current configuration and runs commands from the indicated position through the end, stopping on failure. Numbering starts at 1 and omitting `--from` runs the entire list. It does not keep a retry history or sync any files. Only the selected server needs working SSH credentials. A preview needs no credentials or SSH connection. A real retry still checks the run lock against the configured file paths. Disabled servers, `run: never`, empty lists and out-of-range positions are rejected.
 
-`enabled: false` parks a server: `sync` and `validate` skip it entirely, and the report marks it `skipped`. Every shape check still applies to a disabled server — required fields, name syntax and uniqueness, `port`, `mode`, `other_section`, `post_write.run`, absolute `target`, unique `source` across the whole config, and unique `target` within the server — so a typo in a parked server is a config error, not a surprise on the day it is switched on. Only filesystem and environment checks are skipped: `ssh_key` exists, `known_hosts` exists, `SSH_AUTH_SOCK` when `ssh_key` is empty, and `source` being a regular file or absent. That makes `enabled: false` a legitimate way to park a server whose key is not on this machine yet.
+`enabled: false` parks a server. Sync and validation mark it as `skipped`. Its configuration must still satisfy the schema, including the naming, path and uniqueness rules. Its SSH files and domain lists can be missing and it needs no running SSH agent. Their paths stay reserved so that the log, run lock and active sources cannot overwrite them. An overlapping update cache is bypassed.
 
 **The command timeout cannot be disabled.** `timeout` applies to each command separately. A value of `0s` is treated as "unset" and replaced by the built-in default of `120s`; negative values are rejected. Choose a large finite value if a command legitimately runs long.
 
@@ -276,7 +276,7 @@ When several things fail, the exit code is the code of the first failure in exec
 
 ## Updates
 
-On every ordinary run, if `update.check` is `true` and `--no-update-check` was not passed, domsync asks the GitHub releases API for the latest tag with a 2-second budget and an ETag cache under `os.UserCacheDir()/domsync/update.json`. Checks during `--dry-run` and `update --check` bypass the cache. An ordinary sync also bypasses it if the path conflicts with a file used by the run. When a newer version exists, domsync prints a notice after the report.
+On every ordinary run, if `update.check` is `true` and `--no-update-check` was not passed, domsync asks the GitHub releases API for the latest tag with a 2-second budget and an ETag cache under `os.UserCacheDir()/domsync/update.json`. Checks during `--dry-run` and `update --check` bypass the cache. An ordinary sync also bypasses it if the path conflicts with a configured file, even on a parked server. When a newer version exists, domsync prints a notice after the report.
 
 ```text
 domsync: доступна v1.4.0 (у вас v1.3.2). Обновление: domsync update

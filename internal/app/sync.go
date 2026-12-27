@@ -19,7 +19,7 @@ import (
 )
 
 type Runner interface {
-	ResolvePath(ctx context.Context, path string) (string, error)
+	ResolvePath(ctx context.Context, path string, backup bool) (string, error)
 	ReadFile(ctx context.Context, path string) ([]byte, error)
 	WriteFileAtomic(ctx context.Context, path string, data []byte, opts sshclient.WriteOptions) (sshclient.WriteResult, error)
 	Run(ctx context.Context, command string, timeout time.Duration) (sshclient.CommandResult, error)

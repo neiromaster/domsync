@@ -136,6 +136,46 @@ func Discover(explicit string) (string, error) {
 }
 
 func Load(explicit string) (*Config, error) {
+	cfg, err := loadShape(explicit, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.validateFilesystem(); err != nil {
+		return nil, fmt.Errorf("config %s: %w", cfg.path, err)
+	}
+	if err := cfg.validatePaths(false); err != nil {
+		return nil, fmt.Errorf("config %s: %w", cfg.path, err)
+	}
+	return cfg, nil
+}
+
+type retryScope struct {
+	server  string
+	preview bool
+}
+
+// LoadForRetry validates the complete YAML but needs credentials only for the
+// requested SSH connection. A preview never connects or takes the run lock.
+func LoadForRetry(explicit, name string, preview bool) (*Config, error) {
+	cfg, err := loadShape(explicit, &retryScope{server: name, preview: preview})
+	if err != nil || preview {
+		return cfg, err
+	}
+	for i, srv := range cfg.Servers {
+		if srv.Name != name || !srv.IsEnabled() {
+			continue
+		}
+		if err := srv.validateSSH(serverLabel(i, srv)); err != nil {
+			return nil, fmt.Errorf("config %s: %w", cfg.path, err)
+		}
+		if err := cfg.validatePaths(true); err != nil {
+			return nil, fmt.Errorf("config %s: %w", cfg.path, err)
+		}
+	}
+	return cfg, nil
+}
+
+func loadShape(explicit string, retry *retryScope) (*Config, error) {
 	configPath, err := Discover(explicit)
 	if err != nil {
 		return nil, err
@@ -165,10 +205,10 @@ func Load(explicit string) (*Config, error) {
 	}
 	cfg.path = configPath
 	cfg.applyDefaults()
-	if err := cfg.resolvePaths(); err != nil {
+	if err := cfg.resolvePaths(retry); err != nil {
 		return nil, fmt.Errorf("config %s: %w", configPath, err)
 	}
-	if err := cfg.validate(); err != nil {
+	if err := cfg.validateShape(); err != nil {
 		return nil, fmt.Errorf("config %s: %w", configPath, err)
 	}
 	return &cfg, nil
@@ -240,11 +280,12 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-func (c *Config) resolvePaths() error {
+func (c *Config) resolvePaths(retry *retryScope) error {
 	base := filepath.Dir(c.path)
 	for i := range c.Servers {
 		server := &c.Servers[i]
 		label := serverLabel(i, *server)
+		needSSH := server.IsEnabled() && (retry == nil || (!retry.preview && retry.server == server.Name))
 		for _, field := range []struct {
 			name  string
 			value *string
@@ -252,21 +293,21 @@ func (c *Config) resolvePaths() error {
 			{"ssh_key", &server.SSHKey},
 			{"known_hosts", &server.KnownHosts},
 		} {
-			resolved, err := expandPath(base, *field.value)
+			resolved, err := expandPath(base, *field.value, needSSH)
 			if err != nil {
 				return fmt.Errorf("%s.%s: %w", label, field.name, err)
 			}
 			*field.value = resolved
 		}
 		for j := range server.Files {
-			resolved, err := expandPath(base, server.Files[j].Source)
+			resolved, err := expandPath(base, server.Files[j].Source, retry == nil && server.IsEnabled())
 			if err != nil {
 				return fmt.Errorf("%s.files[%d].source: %w", label, j, err)
 			}
 			server.Files[j].Source = resolved
 		}
 	}
-	resolved, err := expandPath(base, c.Logging.File)
+	resolved, err := expandPath(base, c.Logging.File, retry == nil)
 	if err != nil {
 		return fmt.Errorf("logging.file: %w", err)
 	}
@@ -274,12 +315,16 @@ func (c *Config) resolvePaths() error {
 	return nil
 }
 
-func expandPath(base, value string) (string, error) {
+func expandPath(base, value string, required bool) (string, error) {
 	if value == "" {
 		return "", nil
 	}
 	if value == "~" || strings.HasPrefix(value, "~/") {
 		home, err := os.UserHomeDir()
+		if err != nil && !required {
+			// Preserve the spelling for schema checks, never use it relative to cwd.
+			return value, nil
+		}
 		if err != nil {
 			return "", fmt.Errorf("resolve %q: %w", value, err)
 		}
@@ -292,16 +337,6 @@ func expandPath(base, value string) (string, error) {
 		return filepath.Clean(value), nil
 	}
 	return filepath.Join(base, value), nil
-}
-
-func (c *Config) validate() error {
-	if err := c.validateShape(); err != nil {
-		return err
-	}
-	if err := c.validateFilesystem(); err != nil {
-		return err
-	}
-	return c.validatePaths()
 }
 
 func (c *Config) validateShape() error {
@@ -422,6 +457,17 @@ func validatePair(label string, pair Pair) error {
 	return nil
 }
 
+func (server Server) validateSSH(label string) error {
+	if server.SSHKey != "" {
+		if err := requireRegularFile(label+".ssh_key", server.SSHKey); err != nil {
+			return err
+		}
+	} else if os.Getenv("SSH_AUTH_SOCK") == "" {
+		return fmt.Errorf("%s.ssh_key is empty and SSH_AUTH_SOCK is not set", label)
+	}
+	return requireRegularFile(label+".known_hosts", server.KnownHosts)
+}
+
 func (c *Config) validateFilesystem() error {
 	for i := range c.Servers {
 		server := &c.Servers[i]
@@ -429,14 +475,7 @@ func (c *Config) validateFilesystem() error {
 			continue
 		}
 		label := serverLabel(i, *server)
-		if server.SSHKey != "" {
-			if err := requireRegularFile(label+".ssh_key", server.SSHKey); err != nil {
-				return err
-			}
-		} else if os.Getenv("SSH_AUTH_SOCK") == "" {
-			return fmt.Errorf("%s.ssh_key is empty and SSH_AUTH_SOCK is not set", label)
-		}
-		if err := requireRegularFile(label+".known_hosts", server.KnownHosts); err != nil {
+		if err := server.validateSSH(label); err != nil {
 			return err
 		}
 		for j := range server.Files {

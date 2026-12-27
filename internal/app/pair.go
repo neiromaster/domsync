@@ -170,7 +170,7 @@ func remoteConflicts(ctx context.Context, r Runner, pairs []config.Pair) map[str
 			paths = append(paths, pair.Target+pair.BackupSuffix)
 		}
 		for _, path := range paths {
-			real, err := r.ResolvePath(ctx, path)
+			real, err := r.ResolvePath(ctx, path, path != pair.Target)
 			if err != nil {
 				conflicts[pair.Target] = err
 				continue

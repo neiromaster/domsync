@@ -458,3 +458,56 @@ func TestUpdateRequiresCosignWhenRequested(t *testing.T) {
 		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
 	}
 }
+
+func TestSyncCachePreservesParkedFiles(t *testing.T) {
+	withVersion(t, "v1.0.0")
+	api := newTagServer(t, "v1.1.0")
+	for _, tc := range []struct{ field, file string }{
+		{"source", "parked.txt"},
+		{"absent", "absent.txt"},
+		{"key", "parked.key"},
+		{"hosts", "parked.hosts"},
+		{"unrelated", "cache.json"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			cfg, runners := setupServers(t, []serverSpec{
+				{name: "active", files: []pairSpec{{source: "live", target: "/live", local: "a.com\n", remote: "a.com\n"}}},
+				{name: "parked", disabled: true, files: []pairSpec{{source: "parked.txt", target: "/parked"}}},
+			})
+			body := string(mustRead(t, cfg))
+			head, tail, ok := strings.Cut(body, "  - name: parked")
+			if !ok {
+				t.Fatal("missing parked server")
+			}
+			tail = strings.NewReplacer("./key", "./parked.key", "./known_hosts", "./parked.hosts").Replace(tail)
+			if tc.field == "absent" {
+				tail = strings.Replace(tail, "parked.txt", tc.file, 1)
+			}
+			writeTestFile(t, cfg, head+"  - name: parked"+tail)
+			checker := stubChecker(t, api)
+			checker.CachePath = filepath.Join(filepath.Dir(cfg), tc.file)
+			if tc.field != "absent" && tc.field != "unrelated" {
+				writeTestFile(t, checker.CachePath, "keep.example\n")
+			}
+			rep, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg, CheckUpdate: true, Checker: checker}, dialRunners(t, runners))
+			if err != nil || rep.Update == nil || !rep.Update.Available || !rep.Servers[1].Skipped {
+				t.Fatalf("rep=%+v err=%v", rep, err)
+			}
+			got, err := os.ReadFile(checker.CachePath)
+			switch tc.field {
+			case "absent":
+				if !os.IsNotExist(err) {
+					t.Fatalf("cache created a parked source: %q, %v", got, err)
+				}
+			case "unrelated":
+				if err != nil || !strings.Contains(string(got), "v1.1.0") {
+					t.Fatalf("lost normal caching: %q, %v", got, err)
+				}
+			default:
+				if err != nil || string(got) != "keep.example\n" {
+					t.Fatalf("parked file changed: %q, %v", got, err)
+				}
+			}
+		})
+	}
+}

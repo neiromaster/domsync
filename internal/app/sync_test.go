@@ -28,7 +28,7 @@ type fakeRunner struct {
 	cmdErr   error
 }
 
-func (f *fakeRunner) ResolvePath(_ context.Context, p string) (string, error) { return p, nil }
+func (f *fakeRunner) ResolvePath(_ context.Context, p string, _ bool) (string, error) { return p, nil }
 func (f *fakeRunner) ReadFile(_ context.Context, p string) ([]byte, error) {
 	if err, ok := f.readErrs[p]; ok {
 		return nil, err

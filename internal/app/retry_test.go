@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/neiromaster/domsync/internal/config"
 	"github.com/neiromaster/domsync/internal/report"
 	"github.com/neiromaster/domsync/internal/testutil/sshtest"
 )
@@ -92,5 +93,31 @@ func TestRetryPostWriteHelpWithoutServer(t *testing.T) {
 	code := Run([]string{"retry-post-write", "--help"}, strings.NewReader(""), &out, &stderr)
 	if code != 0 || !strings.Contains(out.String(), "--from") {
 		t.Fatalf("exit=%d out=%q stderr=%q", code, out.String(), stderr.String())
+	}
+}
+
+func TestRetryChecksOnlySelectedCredentials(t *testing.T) {
+	cfg, runners := setupServers(t, []serverSpec{
+		{name: "live", files: []pairSpec{{source: "live", target: "/live"}}},
+		{name: "other", files: []pairSpec{{source: "other", target: "/other"}}},
+	})
+	body := string(mustRead(t, cfg))
+	writeTestFile(t, cfg, strings.Replace(body, "./key", "./missing", 1))
+	if _, err := config.Load(cfg); err == nil {
+		t.Fatal("normal sync should reject missing key")
+	}
+	cli := CLI{Config: cfg, RetryPostWrite: &RetryPostWriteCmd{Server: "other", From: 1}}
+	rep, err := retryPostWrite(t.Context(), cli, dialRunners(t, runners))
+	if err != nil || !rep.OK || len(rep.Servers) != 1 || rep.Servers[0].Name != "other" || len(rep.Servers[0].Commands) != 1 {
+		t.Errorf("retry with unrelated missing key: %+v %v", rep, err)
+	}
+	cli.RetryPostWrite.Server = "live"
+	if _, err := retryPostWrite(t.Context(), cli, dialNever(t)); err == nil {
+		t.Fatal("retry ignored missing key for selected server")
+	}
+	cli.DryRun = true
+	preview, err := retryPostWrite(t.Context(), cli, dialNever(t))
+	if err != nil || !preview.DryRun || len(preview.Servers[0].Commands) != 1 {
+		t.Fatalf("preview needs credentials: %+v %v", preview, err)
 	}
 }

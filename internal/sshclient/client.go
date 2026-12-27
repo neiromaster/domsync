@@ -333,8 +333,12 @@ func withFileTimeout(ctx context.Context) (context.Context, context.CancelFunc) 
 	return context.WithTimeout(ctx, fileTimeout)
 }
 
-func (c *Client) ResolvePath(ctx context.Context, path string) (string, error) {
-	result, err := c.Run(ctx, resolveScript+"resolve "+shellQuote(path), fileTimeout)
+func (c *Client) ResolvePath(ctx context.Context, path string, backup bool) (string, error) {
+	resolver := "resolve "
+	if backup {
+		resolver = "resolve_backup "
+	}
+	result, err := c.Run(ctx, resolveScript+resolver+shellQuote(path), fileTimeout)
 	if err != nil {
 		return "", err
 	}

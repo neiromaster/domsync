@@ -860,3 +860,186 @@ servers:
 		t.Fatal("log can corrupt the bootstrapped source")
 	}
 }
+
+func TestCacheDoesNotCreateSourceUnderLinkedAncestor(t *testing.T) {
+	cfgPath := writeConfig(t, `version: 2
+servers:
+  - name: parked
+    host: example
+    user: u
+    enabled: false
+    files:
+      - source: link/domSyncCache/update.json
+        target: /one
+`)
+	dir := filepath.Dir(cfgPath)
+	if err := os.Symlink(dir, filepath.Join(dir, "link")); err != nil {
+		t.Skip(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CanUseCache(filepath.Join(dir, "domSyncCache", "update.json")) {
+		t.Fatal("cache would create the parked source through a linked ancestor")
+	}
+}
+
+func TestRetryLockCannotCreateUnrelatedSource(t *testing.T) {
+	p := writeConfig(t, `version: 2
+servers:
+  - name: live
+    host: h
+    user: u
+    ssh_key: key
+    known_hosts: known_hosts
+    files: [{source: domains.txt, target: /live}]
+  - name: other
+    host: other
+    user: u
+    ssh_key: absent
+    files: [{source: .domsync.lock, target: /other}]
+`)
+	if _, err := LoadForRetry(p, "live", false); err == nil || !strings.Contains(err.Error(), "lock") {
+		t.Fatalf("want run lock conflict before retry, got %v", err)
+	}
+}
+
+func TestParkedPathsAreReservedForReading(t *testing.T) {
+	const body = `version: 2
+servers:
+  - name: live
+    host: h
+    user: u
+    ssh_key: key
+    known_hosts: known_hosts
+    files: [{source: domains.txt, target: /one}]
+  - name: parked
+    host: other
+    user: u
+    enabled: false
+    ssh_key: parked-key
+    known_hosts: missing-hosts
+    files: [{source: parked-source, target: /two}]
+`
+	for _, tc := range []struct{ name, config string }{
+		{"log", body + "logging: {file: parked-source}\n"},
+		{"lock", strings.Replace(body, "parked-source", ".domsync.lock", 1)},
+		{"active source", strings.Replace(body, "parked-key", "domains.txt", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, tc.config)); err == nil || !strings.Contains(err.Error(), "conflicts") {
+				t.Fatalf("want conflict, got %v", err)
+			}
+		})
+	}
+	p := writeConfig(t, body)
+	dir := filepath.Dir(p)
+	if err := os.Symlink("missing-key", filepath.Join(dir, "parked-key")); err != nil {
+		t.Skip(err)
+	}
+	if _, err := Load(p); err != nil {
+		t.Fatalf("unrelated dangling key: %v", err)
+	}
+	if _, err := LoadForRetry(p, "live", false); err != nil {
+		t.Fatalf("retry with unrelated dangling key: %v", err)
+	}
+}
+
+func TestCacheDoesNotMakeDirectoryAtSource(t *testing.T) {
+	p := writeConfig(t, `version: 2
+servers:
+  - name: live
+    host: example
+    user: u
+    ssh_key: key
+    known_hosts: known_hosts
+    files: [{source: cache/domains, target: /one}]
+`)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Dir(p)
+	for _, path := range []string{"cache/domains/update.json", "cache/domains/nested/update.json"} {
+		if cfg.CanUseCache(filepath.Join(base, path)) {
+			t.Errorf("would create directory at source for %s", path)
+		}
+	}
+	if !cfg.CanUseCache(filepath.Join(base, "cache/domains-other/update.json")) {
+		t.Fatal("unrelated directory blocked")
+	}
+}
+
+func TestRetryDoesNotNeedHomeForUnusedPaths(t *testing.T) {
+	p := writeConfig(t, `version: 2
+servers:
+  - name: live
+    host: live
+    user: u
+    ssh_key: key
+    known_hosts: known_hosts
+    files: [{source: ~/domains, target: /one}]
+  - name: other
+    host: other
+    user: u
+    ssh_key: key
+    files: [{source: other, target: /two}]
+logging: {file: ~/log}
+`)
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	if _, err := os.UserHomeDir(); err == nil {
+		t.Skip("home directory still available")
+	}
+	for _, preview := range []bool{false, true} {
+		if _, err := LoadForRetry(p, "live", preview); err != nil {
+			t.Errorf("preview=%v: %v", preview, err)
+		}
+	}
+	if _, err := LoadForRetry(p, "other", true); err != nil {
+		t.Errorf("preview needs HOME: %v", err)
+	}
+	if _, err := LoadForRetry(p, "other", false); err == nil {
+		t.Fatal("real retry missing known_hosts should fail")
+	}
+	if _, err := Load(p); err == nil {
+		t.Fatal("full sync needs HOME")
+	}
+}
+
+func TestWritableFilesCannotBlockSourceDirectories(t *testing.T) {
+	const base = `version: 2
+servers:
+  - name: live
+    host: example
+    user: u
+    ssh_key: key
+    known_hosts: known_hosts
+    files:
+      - source: parent/domains
+        target: /one
+`
+	for _, tc := range []struct{ name, cfg string }{
+		{"log", base + "logging: {file: parent}\n"},
+		{"lock", strings.Replace(base, "parent/", ".domsync.lock/", 1)},
+		{"second source", base + "      - source: parent\n        target: /two\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, tc.cfg)); err == nil || !strings.Contains(err.Error(), "conflicts") {
+				t.Fatalf("want ancestor conflict, got %v", err)
+			}
+		})
+	}
+	p := writeConfig(t, base)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CanUseCache(filepath.Join(filepath.Dir(p), "parent")) {
+		t.Fatal("cache file would block a source directory")
+	}
+	if !cfg.CanUseCache(filepath.Join(filepath.Dir(p), "parent", "sibling")) {
+		t.Fatal("cache can share a parent directory")
+	}
+}

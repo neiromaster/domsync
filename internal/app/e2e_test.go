@@ -230,3 +230,41 @@ func TestRemoteConflictAtWrite(t *testing.T) {
 		t.Fatalf("target=%q err=%v", mustRead(t, p), err)
 	}
 }
+
+func TestSyncInvalidBackupPreviewMatchesWrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	env := sshtest.Start(t)
+	for _, kind := range []string{"directory", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "provider")
+			backup := target + ".domsync.bak"
+			source := filepath.Join(dir, "domains.txt")
+			writeTestFile(t, source, "new.com\n")
+			writeTestFile(t, target, "old.com\n")
+			if kind == "directory" {
+				if err := os.Mkdir(backup, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				other := filepath.Join(dir, "other")
+				writeTestFile(t, other, "keep.com\n")
+				if err := os.Symlink(other, backup); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := writeRunConfig(t, env, dir, target, "")
+			for _, dry := range []bool{true, false} {
+				rep, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg, DryRun: dry}, dialConfig)
+				if ExitCode(err) != 3 || !strings.Contains(err.Error(), "backup") || rep.Changed || rep.OK {
+					t.Errorf("dry=%v rep=%+v err=%v", dry, rep, err)
+				}
+				if string(mustRead(t, source)) != "new.com\n" || string(mustRead(t, target)) != "old.com\n" {
+					t.Fatal("files changed")
+				}
+			}
+		})
+	}
+}
