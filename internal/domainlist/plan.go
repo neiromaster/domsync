@@ -3,6 +3,7 @@ package domainlist
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -24,19 +25,27 @@ func BuildPlan(in Input) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	return local.BuildPlan(in.Remote, in.OtherSection)
+	remoteSet := make(map[string]struct{}, len(in.Remote))
+	for _, pattern := range in.Remote {
+		remoteSet[pattern] = struct{}{}
+	}
+	return local.buildPlan(in.Remote, remoteSet, in.OtherSection)
 }
 
-func (local *PreparedLocal) BuildPlan(remote []string, otherSection string) (*Plan, error) {
+func (local *PreparedLocal) BuildPlan(remoteData []byte, filename, otherSection string) (*Plan, error) {
+	patterns, remoteSet, err := parseRemote(remoteData, filename)
+	if err != nil {
+		return nil, err
+	}
+	return local.buildPlan(patterns, remoteSet, otherSection)
+}
+
+func (local *PreparedLocal) buildPlan(remote []string, remoteSet map[string]struct{}, otherSection string) (*Plan, error) {
 	localFile := local.file
 	if localFile.HasSections && otherSection == "" {
 		return nil, errors.New("other_section must be set when the local file has sections")
 	}
 	positives, negatives := local.positives, local.negatives
-	remoteSet := make(map[string]struct{}, len(remote))
-	for _, pattern := range remote {
-		remoteSet[pattern] = struct{}{}
-	}
 
 	final := make(map[string]string, len(positives)+len(remoteSet))
 	for pattern, section := range positives {
@@ -68,9 +77,10 @@ func (local *PreparedLocal) BuildPlan(remote []string, otherSection string) (*Pl
 	}
 
 	plan.RouterAdded = subtract(final, remoteSet)
-	plan.RouterRemoved = subtract(remoteSet, final)
 	plan.LocalAdded = subtract(final, positives)
-	plan.LocalRemoved = localRemovals(negatives, remoteSet, final)
+	// Only remote patterns rejected by deletion directives can be absent from final.
+	plan.RouterRemoved = removedPatterns(negatives, remoteSet, final)
+	plan.LocalRemoved = slices.Clone(plan.RouterRemoved)
 	plan.LocalMoved = movedPatterns(positives, negatives, remoteSet)
 
 	return plan, nil
@@ -125,14 +135,22 @@ func mergeSections(localFile *LocalFile, otherSection string, final map[string]s
 	return append(sections, merged)
 }
 
-func localRemovals(negatives map[string]Negative, remoteSet map[string]struct{}, finalSet map[string]string) []string {
-	onRouter := make(map[string]struct{}, len(negatives))
+func removedPatterns(negatives map[string]Negative, remoteSet map[string]struct{}, finalSet map[string]string) []string {
+	removed := []string{}
 	for pattern := range negatives {
-		if _, ok := remoteSet[pattern]; ok {
-			onRouter[pattern] = struct{}{}
+		if _, ok := remoteSet[pattern]; !ok {
+			continue
 		}
+		if _, ok := finalSet[pattern]; ok {
+			continue
+		}
+		if len(removed) == 0 {
+			removed = make([]string, 0, min(len(negatives), len(remoteSet)))
+		}
+		removed = append(removed, pattern)
 	}
-	return subtract(onRouter, finalSet)
+	sort.Strings(removed)
+	return removed
 }
 
 func movedPatterns(positives map[string]string, negatives map[string]Negative, remoteSet map[string]struct{}) []Move {
@@ -167,7 +185,7 @@ func sortedKeys(values map[string]string) []string {
 }
 
 func subtract[A, B any](from map[string]A, exclude map[string]B) []string {
-	result := make([]string, 0, len(from))
+	result := make([]string, 0, max(0, len(from)-len(exclude)))
 	for pattern := range from {
 		if _, ok := exclude[pattern]; ok {
 			continue

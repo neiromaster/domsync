@@ -57,9 +57,9 @@ const maxSectionNameRunes = 64
 
 func ParseLocal(data []byte, filename string) (*LocalFile, error) {
 	data = bytes.TrimPrefix(data, utf8BOM)
-	lines := strings.Split(string(data), "\n")
 	file := &LocalFile{}
 	seen := make(map[string]struct{})
+	lineNo := 0
 	firstRecordLine := 0
 	firstRecordText := ""
 
@@ -67,10 +67,10 @@ func ParseLocal(data []byte, filename string) (*LocalFile, error) {
 		return &ValidationError{File: filename, Line: line, Text: text, Err: err}
 	}
 
-	for index, raw := range lines {
+	for raw := range strings.SplitSeq(string(data), "\n") {
+		lineNo++
 		line := strings.TrimSuffix(raw, "\r")
 		trimmed := strings.TrimSpace(line)
-		lineNo := index + 1
 
 		if trimmed == "" {
 			continue

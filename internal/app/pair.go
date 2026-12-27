@@ -42,11 +42,7 @@ func syncPair(ctx context.Context, runner Runner, pair config.Pair, dryRun, stri
 	if err != nil {
 		return fail(3, err)
 	}
-	remote, err := domainlist.ParseRemote(remoteBytes, pair.Target)
-	if err != nil {
-		return fail(2, err)
-	}
-	plan, err := prepared.BuildPlan(remote, pair.OtherSection)
+	plan, err := prepared.BuildPlan(remoteBytes, pair.Target, pair.OtherSection)
 	if err != nil {
 		return fail(2, err)
 	}
