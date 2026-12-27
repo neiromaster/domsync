@@ -69,7 +69,10 @@ path=%s
 backup=%s
 target=$(resolve "$path")
 if [ -d "$target" ]; then echo "domsync: target is a directory" >&2; exit 1; fi
-if [ -n "$backup" ] && { [ -L "$backup" ] || [ -d "$backup" ]; }; then echo "invalid backup path" >&2; exit 1; fi
+if [ -n "$backup" ]; then
+  backup_target=$(resolve_backup "$backup")
+  if [ "$target" = "$backup_target" ]; then echo "target and backup share a path" >&2; exit 1; fi
+fi
 tmp=$(mktemp "$(dirname "$target")/.domsync.XXXXXX")
 saved=''
 trap 'rm -f "$tmp"; if [ -n "$saved" ]; then rm -f "$saved"; fi' EXIT

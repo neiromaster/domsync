@@ -66,6 +66,25 @@ func TestWriteFileAtomicBackupAndReadBack(t *testing.T) {
 	}
 }
 
+func TestWriteRefusesTargetResolvedToBackup(t *testing.T) {
+	c := dial(t)
+	path := filepath.Join(t.TempDir(), "target")
+	backup := path + ".bak"
+	if err := os.WriteFile(backup, []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(backup, path); err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.WriteFileAtomic(t.Context(), path, []byte("new\n"), WriteOptions{
+		Expected: []byte("old\n"), Backup: true, BackupSuffix: ".bak",
+	})
+	got, readErr := os.ReadFile(backup)
+	if err == nil || res.BackupPath != "" || readErr != nil || string(got) != "old\n" {
+		t.Fatalf("result=%+v err=%v backup=%q readErr=%v", res, err, got, readErr)
+	}
+}
+
 func TestWriteFileAtomicQuotesContent(t *testing.T) {
 	c := dial(t)
 	path := filepath.Join(t.TempDir(), "q.txt")

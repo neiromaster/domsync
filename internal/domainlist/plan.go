@@ -12,22 +12,29 @@ type Input struct {
 	OtherSection string
 }
 
-func BuildPlan(in Input) (*Plan, error) {
-	localFile := in.Local
-	if localFile == nil {
-		return nil, errors.New("local domain list is empty")
-	}
-	if localFile.HasSections && in.OtherSection == "" {
-		return nil, errors.New("other_section must be set when the local file has sections")
-	}
+// PreparedLocal holds the validated indexes across the remote read.
+type PreparedLocal struct {
+	file      *LocalFile
+	positives map[string]string
+	negatives map[string]Negative
+}
 
-	positives, negatives, err := localFile.index()
+func BuildPlan(in Input) (*Plan, error) {
+	local, err := in.Local.Prepare()
 	if err != nil {
 		return nil, err
 	}
+	return local.BuildPlan(in.Remote, in.OtherSection)
+}
 
-	remoteSet := make(map[string]struct{}, len(in.Remote))
-	for _, pattern := range in.Remote {
+func (local *PreparedLocal) BuildPlan(remote []string, otherSection string) (*Plan, error) {
+	localFile := local.file
+	if localFile.HasSections && otherSection == "" {
+		return nil, errors.New("other_section must be set when the local file has sections")
+	}
+	positives, negatives := local.positives, local.negatives
+	remoteSet := make(map[string]struct{}, len(remote))
+	for _, pattern := range remote {
 		remoteSet[pattern] = struct{}{}
 	}
 
@@ -35,14 +42,14 @@ func BuildPlan(in Input) (*Plan, error) {
 	for pattern, section := range positives {
 		final[pattern] = section
 	}
-	for _, pattern := range in.Remote {
+	for _, pattern := range remote {
 		if _, ok := final[pattern]; ok {
 			continue
 		}
 		if _, ok := negatives[pattern]; ok {
 			continue
 		}
-		final[pattern] = in.OtherSection
+		final[pattern] = otherSection
 	}
 
 	if len(final) == 0 && len(remoteSet) > 0 {
@@ -55,17 +62,15 @@ func BuildPlan(in Input) (*Plan, error) {
 		Warnings:    negativeWarnings(localFile, positives, remoteSet),
 	}
 	if localFile.HasSections {
-		plan.Sections = mergeSections(localFile, in.OtherSection, final)
+		plan.Sections = mergeSections(localFile, otherSection, final)
 	} else {
 		plan.Flat = sortedKeys(final)
 	}
 
-	finalSet := toSet(final)
-	positiveSet := toSet(positives)
-	plan.RouterAdded = subtract(finalSet, remoteSet)
-	plan.RouterRemoved = subtract(remoteSet, finalSet)
-	plan.LocalAdded = subtract(finalSet, positiveSet)
-	plan.LocalRemoved = localRemovals(negatives, remoteSet, finalSet)
+	plan.RouterAdded = subtract(final, remoteSet)
+	plan.RouterRemoved = subtract(remoteSet, final)
+	plan.LocalAdded = subtract(final, positives)
+	plan.LocalRemoved = localRemovals(negatives, remoteSet, final)
 	plan.LocalMoved = movedPatterns(positives, negatives, remoteSet)
 
 	return plan, nil
@@ -120,7 +125,7 @@ func mergeSections(localFile *LocalFile, otherSection string, final map[string]s
 	return append(sections, merged)
 }
 
-func localRemovals(negatives map[string]Negative, remoteSet, finalSet map[string]struct{}) []string {
+func localRemovals(negatives map[string]Negative, remoteSet map[string]struct{}, finalSet map[string]string) []string {
 	onRouter := make(map[string]struct{}, len(negatives))
 	for pattern := range negatives {
 		if _, ok := remoteSet[pattern]; ok {
@@ -161,15 +166,7 @@ func sortedKeys(values map[string]string) []string {
 	return keys
 }
 
-func toSet(values map[string]string) map[string]struct{} {
-	set := make(map[string]struct{}, len(values))
-	for key := range values {
-		set[key] = struct{}{}
-	}
-	return set
-}
-
-func subtract(from, exclude map[string]struct{}) []string {
+func subtract[A, B any](from map[string]A, exclude map[string]B) []string {
 	result := make([]string, 0, len(from))
 	for pattern := range from {
 		if _, ok := exclude[pattern]; ok {
@@ -181,24 +178,22 @@ func subtract(from, exclude map[string]struct{}) []string {
 	return result
 }
 
-func (localFile *LocalFile) Validate() error {
-	_, _, err := localFile.index()
-	return err
-}
-
-func (localFile *LocalFile) index() (map[string]string, map[string]Negative, error) {
+func (localFile *LocalFile) Prepare() (*PreparedLocal, error) {
+	if localFile == nil {
+		return nil, errors.New("local domain list is empty")
+	}
 	positives := make(map[string]string, len(localFile.Flat))
 	for _, section := range localFile.Sections {
 		for _, pattern := range section.Entries {
 			if previous, ok := positives[pattern]; ok {
-				return nil, nil, fmt.Errorf("duplicate positive pattern %q in sections %q and %q", pattern, previous, section.Name)
+				return nil, fmt.Errorf("duplicate positive pattern %q in sections %q and %q", pattern, previous, section.Name)
 			}
 			positives[pattern] = section.Name
 		}
 	}
 	for _, pattern := range localFile.Flat {
 		if _, ok := positives[pattern]; ok {
-			return nil, nil, fmt.Errorf("duplicate positive pattern %q", pattern)
+			return nil, fmt.Errorf("duplicate positive pattern %q", pattern)
 		}
 		positives[pattern] = ""
 	}
@@ -206,10 +201,10 @@ func (localFile *LocalFile) index() (map[string]string, map[string]Negative, err
 	negatives := make(map[string]Negative, len(localFile.Negatives))
 	for _, negative := range localFile.Negatives {
 		if _, ok := negatives[negative.Pattern]; ok {
-			return nil, nil, fmt.Errorf("duplicate deletion directive: -%s", negative.Pattern)
+			return nil, fmt.Errorf("duplicate deletion directive: -%s", negative.Pattern)
 		}
 		negatives[negative.Pattern] = negative
 	}
 
-	return positives, negatives, nil
+	return &PreparedLocal{file: localFile, positives: positives, negatives: negatives}, nil
 }

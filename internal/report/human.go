@@ -73,6 +73,8 @@ func writeFileResult(w io.Writer, file FileResult, dryRun bool) {
 
 func writeCommand(w io.Writer, command Command) {
 	switch {
+	case command.Skipped:
+		fmt.Fprintf(w, "  команда: %s — будет выполнена (dry-run)\n", command.Command)
 	case command.Error != "":
 		fmt.Fprintf(w, "  команда: %s — ошибка: %s\n", command.Command, command.Error)
 	case command.ExitCode == 0:

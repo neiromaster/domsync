@@ -209,15 +209,15 @@ File (pair) keys:
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `source` | path | required in version 2 | Local domain list, resolved relative to the config file. A regular file or absent; absent means an empty list. Must be unique across the whole config. |
-| `target` | string | required | Absolute path of the provider file on that server; a trailing `/` is rejected. Must be unique within the server; the same target on two servers is fine. |
+| `target` | string | required | Absolute path of the provider file on that server; a trailing `/` is rejected. Must be unique for the SSH host, port and user. |
 | `other_section` | string | `other` | Section that receives provider-only domains. |
 | `mode` | string | `0644` | Octal permissions for the written provider file, between `0001` and `0777`. Quote it in YAML. |
 | `backup` | boolean | `true` | Copy the previous provider file to the backup path before replacing it. |
 | `backup_suffix` | string | `.domsync.bak` | Suffix appended to `target` for the backup file. |
 
-Two pairs may not share a `source` (resolved absolute path): both would rewrite it, so the config is rejected naming both positions. Two pairs on the same server may not share a `target`; the same path on two different servers is fine. Relative paths resolve against the config file's directory and `~` expands to your home, as described in Quick start.
+Two pairs may not share a `source` (resolved absolute path): both would rewrite it, so the config is rejected naming both positions. Enabled entries with the same SSH host (case-insensitive), port and user share one set of target and backup paths, even when their server names differ. Distinct servers can use the same path. Use consistent connection settings for a shared filesystem. Different DNS aliases or SSH users can still refer to the same files. Relative paths resolve against the config file's directory and `~` expands to your home, as described in Quick start.
 
-Keep the log, lock and enabled sources separate from each other, the config and SSH files. Checks include local file identities and symlinked parents. On macOS and Windows the path comparison also ignores case. Use clean absolute provider paths without dot segments or repeated slashes. The backup suffix cannot contain a slash. Enabled backup names are reserved alongside targets per server. For multiple pairs, sync checks resolved remote paths before writing. Section names in `other_section` cannot have surrounding whitespace.
+Keep the log, lock and enabled sources separate from each other, the config and SSH files. Checks include local file identities and symlinked parents. A writable filename cannot also be a directory needed by another configured file, even if neither exists yet. On macOS and Windows the path comparison also ignores case. Use clean absolute provider paths without dot segments or repeated slashes. The backup suffix cannot contain a slash. Sync checks resolved remote paths before writing, including links between a single target and its own backup. Both sync and its preview reject an enabled backup path that is a symbolic link, a directory or another non-regular file. Section names in `other_section` cannot have surrounding whitespace.
 
 The `post_write.run` setting accepts these values.
 
@@ -227,7 +227,16 @@ The `post_write.run` setting accepts these values.
 
 `--dry-run` never runs commands, and a server whose connection failed runs none. A command failure is recorded and does not undo any write; the sequence stops at the first failing command.
 
-`enabled: false` parks a server: `sync` and `validate` skip it entirely, and the report marks it `skipped`. Every shape check still applies to a disabled server — required fields, name syntax and uniqueness, `port`, `mode`, `other_section`, `post_write.run`, absolute `target`, unique `source` across the whole config, and unique `target` within the server — so a typo in a parked server is a config error, not a surprise on the day it is switched on. Only filesystem and environment checks are skipped: `ssh_key` exists, `known_hosts` exists, `SSH_AUTH_SOCK` when `ssh_key` is empty, and `source` being a regular file or absent. That makes `enabled: false` a legitimate way to park a server whose key is not on this machine yet.
+An ordinary `on_change` run skips commands once the files match. To resume after a command failure, first check whether that command already took effect. For example, if the second command failed on `router`, preview the remaining commands and run them when safe.
+
+```sh
+domsync --dry-run retry-post-write router --from=2
+domsync retry-post-write router --from=2
+```
+
+This uses the current configuration and runs commands from the indicated position through the end, stopping on failure. Numbering starts at 1 and omitting `--from` runs the entire list. It does not keep a retry history or sync any files. Only the selected server needs working SSH credentials. A preview needs no credentials or SSH connection. A real retry still checks the run lock against the configured file paths. Disabled servers, `run: never`, empty lists and out-of-range positions are rejected.
+
+`enabled: false` parks a server. Sync and validation mark it as `skipped`. Its configuration must still satisfy the schema, including the naming, path and uniqueness rules. Its SSH files and domain lists can be missing and it needs no running SSH agent. Their paths stay reserved so that the log, run lock and active sources cannot overwrite them. An overlapping update cache is bypassed.
 
 **The command timeout cannot be disabled.** `timeout` applies to each command separately. A value of `0s` is treated as "unset" and replaced by the built-in default of `120s`; negative values are rejected. Choose a large finite value if a command legitimately runs long.
 
@@ -267,7 +276,7 @@ When several things fail, the exit code is the code of the first failure in exec
 
 ## Updates
 
-On every ordinary run, if `update.check` is `true` and `--no-update-check` was not passed, domsync asks the GitHub releases API for the latest tag with a 2-second budget and an ETag cache under `os.UserCacheDir()/domsync/update.json`. When a newer version exists it prints one line to stderr after the report:
+On every ordinary run, if `update.check` is `true` and `--no-update-check` was not passed, domsync asks the GitHub releases API for the latest tag with a 2-second budget and an ETag cache under `os.UserCacheDir()/domsync/update.json`. Checks during `--dry-run` and `update --check` bypass the cache. An ordinary sync also bypasses it if the path conflicts with a configured file, even on a parked server. When a newer version exists, domsync prints a notice after the report.
 
 ```text
 domsync: доступна v1.4.0 (у вас v1.3.2). Обновление: domsync update
@@ -278,8 +287,9 @@ The notice is suppressed by `--quiet` and `--json`; in JSON the report carries a
 Explicit update commands:
 
 ```sh
-domsync update          # download, verify SHA-256 and replace the binary
-domsync update --check  # check and report only; changes nothing
+domsync update                      # verify SHA-256 and use cosign when available
+domsync update --require-signature  # require cosign and a valid signature
+domsync update --check              # check for a new version only
 ```
 
 Use `domsync update --check` for a preview. Combining `--dry-run` with `update` returns code 4. Installation only proceeds for a newer semantic version. An equal or older release leaves the binary untouched. Development builds without a comparable version cannot self-update.
@@ -345,14 +355,16 @@ domsync: 42 домена, 7 секций
 ## Security
 
 - **Strict host key checking.** Every connection verifies the server key against `known_hosts` using `golang.org/x/crypto/ssh/knownhosts`, whether authentication uses a key file or the ssh-agent. An unknown key aborts with its SHA-256 fingerprint and a `ssh-keyscan` hint; a changed key aborts naming both the presented and the expected fingerprints. TOFU does not exist in v1. The host key type is negotiated from the algorithms recorded for the host in `known_hosts`, so a host with only one recorded key type is not rejected merely because the server also offers another.
-- **Updates in v1 rely on SHA-256 only.** The binary checks the downloaded archive against `checksums.txt` from the release and extracts only the expected executable, rejecting path traversal. GoReleaser also publishes a cosign keyless signature bundle (`checksums.txt.sigstore.json`) and GitHub build attestations; these are for manual verification, not checked by the CLI. To verify a release by hand:
+- **Standalone updates** always check the SHA-256 digest of the archive against `checksums.txt`. When `cosign` is on PATH, domsync first verifies the signed manifest against the GitHub Actions issuer and the release workflow for the exact tag. A missing bundle or a verification failure stops the update. Without `cosign`, the default is SHA-256 alone. Use `domsync update --require-signature` to refuse that fallback. GitHub build attestations are separate. To verify a specific manifest manually, set `tag` to the release you want.
 
   ```sh
-  curl -fsSL -O https://github.com/neiromaster/domsync/releases/latest/download/checksums.txt
-  curl -fsSL -O https://github.com/neiromaster/domsync/releases/latest/download/checksums.txt.sigstore.json
+  tag=v1.3.5
+  base="https://github.com/neiromaster/domsync/releases/download/$tag"
+  curl -fsSL -O "$base/checksums.txt"
+  curl -fsSL -O "$base/checksums.txt.sigstore.json"
   cosign verify-blob --bundle checksums.txt.sigstore.json \
-    --certificate-identity-regexp '^https://github.com/neiromaster/domsync/' \
-    --certificate-oidc-issuer-regexp '^https://token\.actions\.githubusercontent\.com$' \
+    --certificate-identity "https://github.com/neiromaster/domsync/.github/workflows/release.yml@refs/tags/$tag" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
     checksums.txt
   ```
 

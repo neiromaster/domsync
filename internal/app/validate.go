@@ -101,7 +101,7 @@ func validatePairResult(pair config.Pair) validateFile {
 	if err != nil {
 		return result.failed(withCode(2, err))
 	}
-	if err := local.Validate(); err != nil {
+	if _, err := local.Prepare(); err != nil {
 		return result.failed(withCode(2, err))
 	}
 	result.Total, result.Sections = localCounts(local)

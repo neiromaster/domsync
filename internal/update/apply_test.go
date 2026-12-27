@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -234,5 +235,75 @@ func TestApplySkipsNonUpgrade(t *testing.T) {
 		if err != nil || tag != current || readErr != nil || string(b) != "original" {
 			t.Errorf("current=%s tag=%s data=%q err=%v readErr=%v", current, tag, b, err, readErr)
 		}
+	}
+}
+
+func TestApplyVerifiesManifestBeforeReplacement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test verifier uses sh")
+	}
+	dir := t.TempDir()
+	archive := tarGz(t, map[string]string{"domsync": "new"})
+	sum := sha256.Sum256(archive)
+	name := "domsync_1.2.3_darwin_arm64.tar.gz"
+	manifest := hex.EncodeToString(sum[:]) + "  " + name + "\n"
+	target := filepath.Join(dir, "domsync")
+	verifier := filepath.Join(dir, "cosign")
+	t.Setenv("MANIFEST", strings.TrimSpace(manifest))
+	script := `#!/bin/sh
+set -eu
+test "$1" = verify-blob
+test "$2" = --bundle
+test "$(cat "$3")" = "signed"
+test "$4" = --certificate-identity
+test "$5" = "https://github.com/o/r/.github/workflows/release.yml@refs/tags/v1.2.3"
+test "$6" = --certificate-oidc-issuer
+test "$7" = https://token.actions.githubusercontent.com
+test "$(cat "$8")" = "$MANIFEST"
+`
+	if err := os.WriteFile(verifier, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, bundle := range []string{"missing", "rejected", "signed"} {
+		t.Run(bundle, func(t *testing.T) {
+			if err := os.WriteFile(target, []byte("old"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				base := "http://" + r.Host
+				switch r.URL.Path {
+				case "/repos/o/r/releases/latest":
+					assets := []releaseAsset{{name, base + "/archive"}, {"checksums.txt", base + "/checksums"}}
+					if bundle != "missing" {
+						assets = append(assets, releaseAsset{"checksums.txt.sigstore.json", base + "/bundle"})
+					}
+					_ = json.NewEncoder(w).Encode(githubRelease{"v1.2.3", assets})
+				case "/checksums":
+					_, _ = w.Write([]byte(manifest))
+				case "/bundle":
+					_, _ = w.Write([]byte(bundle))
+				case "/archive":
+					if bundle != "signed" {
+						t.Error("archive requested before signature verification")
+					}
+					_, _ = w.Write(archive)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			_, err := Apply(t.Context(), ApplyOptions{CosignPath: verifier, BaseURL: srv.URL, Repo: "o/r", Current: "v1.0.0", GOOS: "darwin", GOARCH: "arm64", Target: target, Client: srv.Client()})
+			got, readErr := os.ReadFile(target)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if bundle == "signed" {
+				if err != nil || string(got) != "new" {
+					t.Fatalf("err=%v target=%q", err, got)
+				}
+			} else if err == nil || string(got) != "old" {
+				t.Fatalf("err=%v target=%q", err, got)
+			}
+		})
 	}
 }

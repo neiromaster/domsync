@@ -15,4 +15,11 @@ const resolveScript = `resolve() {
     printf '%s/%s\n' "${dir%/}" "${1##*/}"
   fi
 }
+resolve_backup() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+    echo "invalid backup path" >&2
+    return 1
+  fi
+  resolve "$1"
+}
 `
