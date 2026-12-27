@@ -598,7 +598,7 @@ servers:
     ssh_key: ./key
     known_hosts: ./known_hosts
     files:
-      - source: ./key
+      - source: ./second.txt
         target: /shared.txt
 `)
 	if _, err := Load(path); err != nil {
@@ -773,5 +773,68 @@ func TestDiscoverOrder(t *testing.T) {
 	}
 	if got, err := Discover(""); err != nil || got != filepath.Join(dir, "domsync.yaml") {
 		t.Fatalf("cwd = %q, %v", got, err)
+	}
+}
+
+func TestPathConflicts(t *testing.T) {
+	const base = `version: 2
+servers:
+  - name: router
+    host: h
+    user: u
+    ssh_key: key
+    known_hosts: known_hosts
+    files:
+      - source: domains.txt
+        target: /one
+`
+	for _, tc := range []struct{ name, extra, want string }{
+		{"backup", "      - source: two\n        target: /one.domsync.bak\n", "backup"},
+		{"alias", "      - source: two\n        target: /./one\n", "target"},
+		{"suffix", "        backup_suffix: /../two\n", "backup_suffix"},
+		{"log", "logging: {file: domains.txt}\n", "source"},
+		{"config", "logging: {file: domsync.yaml}\n", "config"},
+		{"lock", "logging: {file: .domsync.lock}\n", "lock"},
+		{"key", "logging: {file: key}\n", "ssh_key"},
+		{"padded section", "        other_section: ' other '\n", "other_section"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, base+tc.extra))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %s conflict, got %v", tc.want, err)
+			}
+		})
+	}
+	for _, name := range []string{"domains.txt", "missing"} {
+		t.Run("link "+name, func(t *testing.T) {
+			p := writeConfig(t, strings.Replace(base, "domains.txt", name, 1)+"      - source: linked/"+name+"\n        target: /two\n")
+			if err := os.Symlink(filepath.Dir(p), filepath.Join(filepath.Dir(p), "linked")); err != nil {
+				t.Skip(err)
+			}
+			if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "source") {
+				t.Fatalf("shared file: %v", err)
+			}
+		})
+	}
+}
+
+func TestAbsentCaseAliases(t *testing.T) {
+	p := writeConfig(t, `version: 2
+logging: {file: MISSING}
+servers:
+  - name: r
+    user: u
+    host: h
+    ssh_key: key
+    known_hosts: known_hosts
+    files:
+      - source: missing
+        target: /x
+`)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(p), "KEY")); err != nil {
+		t.Skip("case sensitive volume")
+	}
+	if _, err := Load(p); err == nil {
+		t.Fatal("log can corrupt the bootstrapped source")
 	}
 }

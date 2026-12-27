@@ -42,29 +42,27 @@ func stubChecker(t *testing.T, srv *httptest.Server) *update.Checker {
 }
 
 func TestRunUpdateRefusesBrewAndNPM(t *testing.T) {
-	old := detectInstall
-	defer func() { detectInstall = old }()
-	detectInstall = func(string) update.InstallKind { return update.InstallBrew }
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallBrew }
 	var out, errOut bytes.Buffer
-	code := runUpdate(t.Context(), CLI{Update: &UpdateCmd{}}, &out, &errOut)
+	code := d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{}}, &out, &errOut)
 	if code != 4 || !strings.Contains(errOut.String(), "brew upgrade --cask domsync") {
 		t.Fatalf("code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
-	detectInstall = func(string) update.InstallKind { return update.InstallNPM }
+	d.detectInstall = func(string) update.InstallKind { return update.InstallNPM }
 	out.Reset()
 	errOut.Reset()
-	code = runUpdate(t.Context(), CLI{Update: &UpdateCmd{}}, &out, &errOut)
+	code = d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{}}, &out, &errOut)
 	if code != 4 || !strings.Contains(errOut.String(), "npm i -g @domsync/domsync@latest") {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
 }
 
 func TestRunUpdateRefusalJSONReportsError(t *testing.T) {
-	old := detectInstall
-	defer func() { detectInstall = old }()
-	detectInstall = func(string) update.InstallKind { return update.InstallBrew }
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallBrew }
 	var out, errOut bytes.Buffer
-	code := runUpdate(t.Context(), CLI{Update: &UpdateCmd{}, JSON: true}, &out, &errOut)
+	code := d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{}, JSON: true}, &out, &errOut)
 	if code != 4 || !strings.Contains(errOut.String(), "brew upgrade --cask domsync") {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -81,14 +79,13 @@ func TestRunUpdateRefusalJSONReportsError(t *testing.T) {
 }
 
 func TestRunUpdateCheckPrintsAvailability(t *testing.T) {
-	oldDetect, oldNew := detectInstall, newChecker
-	defer func() { detectInstall, newChecker = oldDetect, oldNew }()
-	detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
 	withVersion(t, "v1.0.0")
 	srv := newTagServer(t, "v1.1.0")
-	newChecker = func() *update.Checker { return stubChecker(t, srv) }
+	d.newChecker = func() *update.Checker { return stubChecker(t, srv) }
 	var out, errOut bytes.Buffer
-	code := runUpdate(t.Context(), CLI{Update: &UpdateCmd{Check: true}}, &out, &errOut)
+	code := d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{Check: true}}, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -98,14 +95,13 @@ func TestRunUpdateCheckPrintsAvailability(t *testing.T) {
 }
 
 func TestRunUpdateCheckNoUpdate(t *testing.T) {
-	oldDetect, oldNew := detectInstall, newChecker
-	defer func() { detectInstall, newChecker = oldDetect, oldNew }()
-	detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
 	withVersion(t, "v1.1.0")
 	srv := newTagServer(t, "v1.1.0")
-	newChecker = func() *update.Checker { return stubChecker(t, srv) }
+	d.newChecker = func() *update.Checker { return stubChecker(t, srv) }
 	var out, errOut bytes.Buffer
-	code := runUpdate(t.Context(), CLI{Update: &UpdateCmd{Check: true}}, &out, &errOut)
+	code := d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{Check: true}}, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -115,31 +111,29 @@ func TestRunUpdateCheckNoUpdate(t *testing.T) {
 }
 
 func TestRunUpdateCheckError(t *testing.T) {
-	oldDetect, oldNew := detectInstall, newChecker
-	defer func() { detectInstall, newChecker = oldDetect, oldNew }()
-	detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
 	withVersion(t, "v1.0.0")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	newChecker = func() *update.Checker { return stubChecker(t, srv) }
+	d.newChecker = func() *update.Checker { return stubChecker(t, srv) }
 	var out, errOut bytes.Buffer
-	code := runUpdate(t.Context(), CLI{Update: &UpdateCmd{Check: true}}, &out, &errOut)
+	code := d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{Check: true}}, &out, &errOut)
 	if code != 4 || errOut.Len() == 0 || out.Len() != 0 {
 		t.Fatalf("code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 }
 
 func TestRunUpdateCheckJSON(t *testing.T) {
-	oldDetect, oldNew := detectInstall, newChecker
-	defer func() { detectInstall, newChecker = oldDetect, oldNew }()
-	detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
 	withVersion(t, "v1.0.0")
 	srv := newTagServer(t, "v1.1.0")
-	newChecker = func() *update.Checker { return stubChecker(t, srv) }
+	d.newChecker = func() *update.Checker { return stubChecker(t, srv) }
 	var out, errOut bytes.Buffer
-	code := runUpdate(t.Context(), CLI{Update: &UpdateCmd{Check: true}, JSON: true}, &out, &errOut)
+	code := d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{Check: true}, JSON: true}, &out, &errOut)
 	if code != 0 || errOut.Len() != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -156,14 +150,13 @@ func TestRunUpdateCheckJSON(t *testing.T) {
 }
 
 func TestRunDispatchesUpdateCommand(t *testing.T) {
-	oldDetect, oldNew := detectInstall, newChecker
-	defer func() { detectInstall, newChecker = oldDetect, oldNew }()
-	detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
 	withVersion(t, "v1.0.0")
 	srv := newTagServer(t, "v1.1.0")
-	newChecker = func() *update.Checker { return stubChecker(t, srv) }
+	d.newChecker = func() *update.Checker { return stubChecker(t, srv) }
 	var out, errOut bytes.Buffer
-	code := Run([]string{"update", "--check"}, strings.NewReader(""), &out, &errOut)
+	code := d.run([]string{"update", "--check"}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("exit=%d stderr=%q", code, errOut.String())
 	}
@@ -173,17 +166,16 @@ func TestRunDispatchesUpdateCommand(t *testing.T) {
 }
 
 func TestRunUpdateApplySuccess(t *testing.T) {
-	oldDetect, oldApply := detectInstall, applyUpdate
-	defer func() { detectInstall, applyUpdate = oldDetect, oldApply }()
-	detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
 	withVersion(t, "v1.0.0")
 	var gotOpts update.ApplyOptions
-	applyUpdate = func(_ context.Context, opts update.ApplyOptions) (string, error) {
+	d.applyUpdate = func(_ context.Context, opts update.ApplyOptions) (string, error) {
 		gotOpts = opts
 		return "v1.1.0", nil
 	}
 	var out, errOut bytes.Buffer
-	code := runUpdate(t.Context(), CLI{Update: &UpdateCmd{}}, &out, &errOut)
+	code := d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{}}, &out, &errOut)
 	if code != 0 || errOut.Len() != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -198,28 +190,26 @@ func TestRunUpdateApplySuccess(t *testing.T) {
 }
 
 func TestRunUpdateApplyFailure(t *testing.T) {
-	oldDetect, oldApply := detectInstall, applyUpdate
-	defer func() { detectInstall, applyUpdate = oldDetect, oldApply }()
-	detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
 	withVersion(t, "v1.0.0")
-	applyUpdate = func(context.Context, update.ApplyOptions) (string, error) {
+	d.applyUpdate = func(context.Context, update.ApplyOptions) (string, error) {
 		return "", errors.New("checksum mismatch")
 	}
 	var out, errOut bytes.Buffer
-	code := runUpdate(t.Context(), CLI{Update: &UpdateCmd{}}, &out, &errOut)
+	code := d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{}}, &out, &errOut)
 	if code != 4 || out.Len() != 0 || !strings.Contains(errOut.String(), "checksum mismatch") {
 		t.Fatalf("code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 }
 
 func TestRunUpdateApplyJSONSuccess(t *testing.T) {
-	oldDetect, oldApply := detectInstall, applyUpdate
-	defer func() { detectInstall, applyUpdate = oldDetect, oldApply }()
-	detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
 	withVersion(t, "v1.0.0")
-	applyUpdate = func(context.Context, update.ApplyOptions) (string, error) { return "v1.1.0", nil }
+	d.applyUpdate = func(context.Context, update.ApplyOptions) (string, error) { return "v1.1.0", nil }
 	var out, errOut bytes.Buffer
-	code := runUpdate(t.Context(), CLI{Update: &UpdateCmd{}, JSON: true}, &out, &errOut)
+	code := d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{}, JSON: true}, &out, &errOut)
 	if code != 0 || errOut.Len() != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -351,15 +341,11 @@ func TestUpdateNotification(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test SSH server executes sh")
 	}
-	oldDetect, oldNew := detectInstall, newChecker
-	oldVersion := version.Version
-	defer func() {
-		detectInstall, newChecker = oldDetect, oldNew
-		version.Version = oldVersion
-	}()
-	version.Version = "v1.0.0"
+
+	d := defaultCommands()
+	withVersion(t, "v1.0.0")
 	srv := newTagServer(t, "v1.1.0")
-	newChecker = func() *update.Checker { return stubChecker(t, srv) }
+	d.newChecker = func() *update.Checker { return stubChecker(t, srv) }
 	env := sshtest.Start(t)
 	dir := t.TempDir()
 	remoteDir := filepath.Join(dir, "remote")
@@ -388,7 +374,7 @@ func TestUpdateNotification(t *testing.T) {
 	run := func(extra ...string) (string, string, int) {
 		var out, errOut bytes.Buffer
 		args := append([]string{"--config", filepath.Join(dir, "domsync.yaml")}, extra...)
-		code := Run(args, strings.NewReader(""), &out, &errOut)
+		code := d.run(args, strings.NewReader(""), &out, &errOut)
 		return out.String(), errOut.String(), code
 	}
 	_, errOut, code := run()
@@ -414,5 +400,18 @@ func TestUpdateNotification(t *testing.T) {
 	}
 	if doc.Update == nil || !doc.Update.Available || doc.Update.Latest != "v1.1.0" {
 		t.Fatalf("json update = %+v in %s", doc.Update, out)
+	}
+}
+
+func TestDryRunUpdateRefusesInstallation(t *testing.T) {
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
+	d.applyUpdate = func(context.Context, update.ApplyOptions) (string, error) {
+		t.Fatal("installer called")
+		return "", nil
+	}
+	var out, stderr bytes.Buffer
+	if code := d.run([]string{"--dry-run", "update"}, strings.NewReader(""), &out, &stderr); code != 4 || !strings.Contains(stderr.String(), "--check") {
+		t.Fatalf("code=%d stderr=%s", code, stderr.String())
 	}
 }

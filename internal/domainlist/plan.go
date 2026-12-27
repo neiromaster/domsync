@@ -21,28 +21,9 @@ func BuildPlan(in Input) (*Plan, error) {
 		return nil, errors.New("other_section must be set when the local file has sections")
 	}
 
-	positives := make(map[string]string, len(localFile.Flat))
-	for _, section := range localFile.Sections {
-		for _, pattern := range section.Entries {
-			if previous, ok := positives[pattern]; ok {
-				return nil, fmt.Errorf("duplicate positive pattern %q in sections %q and %q", pattern, previous, section.Name)
-			}
-			positives[pattern] = section.Name
-		}
-	}
-	for _, pattern := range localFile.Flat {
-		if _, ok := positives[pattern]; ok {
-			return nil, fmt.Errorf("duplicate positive pattern %q", pattern)
-		}
-		positives[pattern] = ""
-	}
-
-	negatives := make(map[string]Negative, len(localFile.Negatives))
-	for _, negative := range localFile.Negatives {
-		if _, ok := negatives[negative.Pattern]; ok {
-			return nil, fmt.Errorf("duplicate deletion directive: -%s", negative.Pattern)
-		}
-		negatives[negative.Pattern] = negative
+	positives, negatives, err := localFile.index()
+	if err != nil {
+		return nil, err
 	}
 
 	remoteSet := make(map[string]struct{}, len(in.Remote))
@@ -198,4 +179,37 @@ func subtract(from, exclude map[string]struct{}) []string {
 	}
 	sort.Strings(result)
 	return result
+}
+
+func (localFile *LocalFile) Validate() error {
+	_, _, err := localFile.index()
+	return err
+}
+
+func (localFile *LocalFile) index() (map[string]string, map[string]Negative, error) {
+	positives := make(map[string]string, len(localFile.Flat))
+	for _, section := range localFile.Sections {
+		for _, pattern := range section.Entries {
+			if previous, ok := positives[pattern]; ok {
+				return nil, nil, fmt.Errorf("duplicate positive pattern %q in sections %q and %q", pattern, previous, section.Name)
+			}
+			positives[pattern] = section.Name
+		}
+	}
+	for _, pattern := range localFile.Flat {
+		if _, ok := positives[pattern]; ok {
+			return nil, nil, fmt.Errorf("duplicate positive pattern %q", pattern)
+		}
+		positives[pattern] = ""
+	}
+
+	negatives := make(map[string]Negative, len(localFile.Negatives))
+	for _, negative := range localFile.Negatives {
+		if _, ok := negatives[negative.Pattern]; ok {
+			return nil, nil, fmt.Errorf("duplicate deletion directive: -%s", negative.Pattern)
+		}
+		negatives[negative.Pattern] = negative
+	}
+
+	return positives, negatives, nil
 }

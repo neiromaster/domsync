@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
@@ -28,14 +29,18 @@ type Env struct {
 }
 
 type server struct {
-	listener net.Listener
-	mu       sync.Mutex
-	conns    map[net.Conn]struct{}
-	stopping bool
-	wg       sync.WaitGroup
+	startDelay time.Duration
+	openDelay  time.Duration
+	listener   net.Listener
+	mu         sync.Mutex
+	conns      map[net.Conn]struct{}
+	stopping   bool
+	wg         sync.WaitGroup
 }
 
-func Start(t *testing.T) *Env {
+func Start(t *testing.T) *Env { t.Helper(); return StartWithDelay(t, 0, 0) }
+
+func StartWithDelay(t *testing.T, openDelay, startDelay time.Duration) *Env {
 	t.Helper()
 	_, hostKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -88,7 +93,7 @@ func Start(t *testing.T) *Env {
 	}
 	config.AddHostKey(hostSigner)
 
-	srv := &server{listener: listener, conns: make(map[net.Conn]struct{})}
+	srv := &server{startDelay: startDelay, openDelay: openDelay, listener: listener, conns: make(map[net.Conn]struct{})}
 	srv.wg.Add(1)
 	go srv.accept(config)
 	t.Cleanup(srv.stop)
@@ -156,6 +161,7 @@ func (s *server) serve(conn net.Conn, config *ssh.ServerConfig) {
 			_ = newChannel.Reject(ssh.UnknownChannelType, "unsupported channel type")
 			continue
 		}
+		time.Sleep(s.openDelay)
 		channel, requests, err := newChannel.Accept()
 		if err != nil {
 			continue
@@ -180,7 +186,10 @@ func (s *server) handleSession(channel ssh.Channel, requests <-chan *ssh.Request
 			_ = request.Reply(false, nil)
 			return
 		}
-		_ = request.Reply(true, nil)
+		time.Sleep(s.startDelay)
+		if err := request.Reply(true, nil); err != nil {
+			return
+		}
 		status := runCommand(channel, payload.Command, requests)
 		exit := struct {
 			Status uint32

@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 )
 
-func writeLocalAtomic(path string, data []byte) (err error) {
+func replaceLocal(path string, data, expected []byte) (err error) {
 	target := path
 	if resolved, resolveErr := filepath.EvalSymlinks(path); resolveErr == nil {
 		target = resolved
@@ -35,6 +35,9 @@ func writeLocalAtomic(path string, data []byte) (err error) {
 		return err
 	}
 	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = checkLocal(path, expected); err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), target)

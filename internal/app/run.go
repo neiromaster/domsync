@@ -17,6 +17,10 @@ import (
 )
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return defaultCommands().run(args, stdin, stdout, stderr)
+}
+
+func (d commands) run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var cli CLI
 	parser, err := kong.New(&cli,
 		kong.Name("domsync"),
@@ -45,21 +49,21 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if ctx.Command() == "update" {
-		return runUpdate(context.Background(), cli, stdout, stderr)
+		return d.runUpdate(context.Background(), cli, stdout, stderr)
 	}
 	if ctx.Command() == "validate" {
 		return runValidate(cli, stdout, stderr)
 	}
 	if ctx.Command() == "uninstall" {
-		return runUninstall(context.Background(), cli, stdin, stdout, stderr)
+		return d.runUninstall(context.Background(), cli, stdin, stdout, stderr)
 	}
-	return runSync(context.Background(), cli, stdout, stderr)
+	return d.runSync(context.Background(), cli, stdout, stderr)
 }
 
-func runSync(ctx context.Context, cli CLI, stdout, stderr io.Writer) int {
+func (d commands) runSync(ctx context.Context, cli CLI, stdout, stderr io.Writer) int {
 	var checker *update.Checker
 	if !cli.NoUpdateCheck {
-		checker = newChecker()
+		checker = d.newChecker()
 	}
 	rep, err := Sync(ctx, SyncOptions{
 		ConfigPath:  cli.Config,
@@ -83,7 +87,7 @@ func runSync(ctx context.Context, cli CLI, stdout, stderr io.Writer) int {
 			if encErr := report.JSON(stdout, rep); encErr != nil {
 				fmt.Fprintln(stderr, encErr)
 			}
-		} else {
+		} else if !cli.Quiet {
 			report.Human(stderr, rep)
 		}
 		fmt.Fprintln(stderr, "domsync:", err)

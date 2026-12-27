@@ -79,6 +79,24 @@ func TestAuthMethodsEncryptedKeyFallsBackToAgent(t *testing.T) {
 	}()
 	t.Setenv("SSH_AUTH_SOCK", sock)
 
+	srv := sshtest.Start(t)
+	other := sshtest.Start(t)
+	key, err := os.ReadFile(srv.KeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := ssh.ParseRawPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = keyring.Add(agent.AddedKey{PrivateKey: priv}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := Dial(t.Context(), Options{Host: srv.Host, Port: srv.Port, KnownHosts: srv.KnownHostsPath, User: "u", KeyPath: other.KeyPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
 	methods, agentConn, err := authMethods(context.Background(), Options{KeyPath: writeEncryptedKey(t)})
 	if err != nil {
 		t.Fatal(err)
@@ -220,4 +238,46 @@ func knownHostKey(t *testing.T, path string) ssh.PublicKey {
 		t.Fatal(err)
 	}
 	return key
+}
+
+func TestTimeoutIncludesStart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	for _, tc := range []struct {
+		name                  string
+		openDelay, startDelay time.Duration
+	}{
+		{"open", time.Second, 0}, {"start", 0, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := sshtest.StartWithDelay(t, tc.openDelay, tc.startDelay)
+			c, err := Dial(t.Context(), Options{Host: srv.Host, Port: srv.Port, KnownHosts: srv.KnownHostsPath, User: "u", KeyPath: srv.KeyPath})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.Close() }()
+			start := time.Now()
+			_, err = c.Run(t.Context(), "true", 50*time.Millisecond)
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 750*time.Millisecond {
+				t.Fatalf("elapsed=%s err=%v", time.Since(start), err)
+			}
+		})
+	}
+
+}
+
+func TestReadRejectsInvalidFiles(t *testing.T) {
+	c := dial(t)
+	dir := t.TempDir()
+	if _, err := c.ReadFile(t.Context(), dir); err == nil || errors.Is(err, ErrNotExist) {
+		t.Errorf("directory: %v", err)
+	}
+	p := filepath.Join(dir, "large")
+	if err := os.WriteFile(p, make([]byte, (10<<20)+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ReadFile(t.Context(), p); err == nil {
+		t.Error("oversized file accepted")
+	}
 }

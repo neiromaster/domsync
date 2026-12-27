@@ -65,8 +65,15 @@ func (c *Checker) Check(ctx context.Context, current string) (Info, error) {
 		return info, err
 	}
 	info.Latest = latest
-	info.Available = semver.Compare(canonical(latest), canonical(current)) > 0
-	return info, nil
+	info.Available, err = newerRelease(latest, current)
+	return info, err
+}
+
+func newerRelease(latest, current string) (bool, error) {
+	if !semver.IsValid(canonical(latest)) || !semver.IsValid(canonical(current)) {
+		return false, fmt.Errorf("cannot compare versions %q and %q", latest, current)
+	}
+	return semver.Compare(canonical(latest), canonical(current)) > 0, nil
 }
 
 func (c *Checker) LatestTag(ctx context.Context) (string, error) {

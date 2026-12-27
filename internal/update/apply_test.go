@@ -217,3 +217,22 @@ func TestApplyRejectsZipTraversal(t *testing.T) {
 		t.Fatalf("target modified on traversal: %q", body)
 	}
 }
+
+func TestApplySkipsNonUpgrade(t *testing.T) {
+	archive := tarGz(t, map[string]string{"domsync": "older"})
+	asset := AssetName("v1.2.3", "darwin", "arm64")
+	sum := sha256.Sum256(archive)
+	srv := applyServer(t, asset, archive, hex.EncodeToString(sum[:])+"  "+asset+"\n")
+	defer srv.Close()
+	for _, current := range []string{"1.2.3", "v1.3.5"} {
+		target := filepath.Join(t.TempDir(), "domsync")
+		if err := os.WriteFile(target, []byte("original"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tag, err := Apply(t.Context(), ApplyOptions{BaseURL: srv.URL, Repo: "o/r", Current: current, GOOS: "darwin", GOARCH: "arm64", Target: target, Client: srv.Client()})
+		b, readErr := os.ReadFile(target)
+		if err != nil || tag != current || readErr != nil || string(b) != "original" {
+			t.Errorf("current=%s tag=%s data=%q err=%v readErr=%v", current, tag, b, err, readErr)
+		}
+	}
+}

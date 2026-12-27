@@ -8,6 +8,11 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
+gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern checksums.txt --dir "$WORK"
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  printf '%s  checksums.txt\n' "${MANIFEST_SHA256:?missing build manifest digest}" | (cd "$WORK" && shasum -a 256 -c -)
+fi
+
 provenance=false
 publish_args=(--access public)
 if [ -n "${GITHUB_ACTIONS:-}" ]; then
@@ -48,6 +53,10 @@ for pair in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 wind
   asset="domsync_${VERSION}_${goos}_${goarch}.${ext}"
   gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
     --pattern "$asset" --dir "$download_dir"
+
+  checksum=$(awk -v name="$asset" '$2 == name { print $1 }' "$WORK/checksums.txt")
+  [[ "$checksum" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Invalid checksum for $asset" >&2; exit 1; }
+  printf '%s  %s\n' "$checksum" "$asset" | (cd "$download_dir" && shasum -a 256 -c -)
 
   if [ "$goos" = windows ]; then
     unzip -q "$download_dir/$asset" -d "$pkg_dir"

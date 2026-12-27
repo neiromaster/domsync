@@ -9,7 +9,7 @@ import (
 
 func TestWriteLocalAtomic(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "domains.txt")
-	if err := writeLocalAtomic(path, []byte("+.a.com\n")); err != nil {
+	if err := replaceLocal(path, []byte("+.a.com\n"), nil); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(path)
@@ -31,7 +31,7 @@ func TestWriteLocalAtomicFollowsSymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeLocalAtomic(link, []byte("new\n")); err != nil {
+	if err := replaceLocal(link, []byte("new\n"), []byte("old\n")); err != nil {
 		t.Fatal(err)
 	}
 	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {

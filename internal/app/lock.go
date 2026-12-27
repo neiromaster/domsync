@@ -2,23 +2,12 @@ package app
 
 import (
 	"fmt"
-	"path/filepath"
-	"strings"
 
 	"github.com/gofrs/flock"
 )
 
 type runLock struct {
 	file *flock.Flock
-}
-
-func lockPath(configPath string) string {
-	name := filepath.Base(configPath)
-	if ext := filepath.Ext(name); ext != "" && ext != name {
-		name = strings.TrimSuffix(name, ext)
-	}
-	name = strings.TrimLeft(name, ".")
-	return filepath.Join(filepath.Dir(configPath), "."+name+".lock")
 }
 
 func acquireRunLock(path string) (*runLock, error) {

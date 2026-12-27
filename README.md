@@ -70,6 +70,8 @@ Edit `domsync.yaml`: in the `router` server set `host`, `user`, `ssh_key` and th
 domsync
 ```
 
+The server needs a POSIX shell with `readlink -f`, `mktemp`, `wc`, `cat`, `cp`, `mv`, `rm`, `dirname`, `chmod` and either `sha256sum` or `shasum -a 256` for updates to existing files.
+
 The config is looked up in this order: `--config <path>`, the `DOMSYNC_CONFIG` environment variable, then `./domsync.yaml` in the current directory. Relative paths inside the config (`servers[].ssh_key`, `servers[].known_hosts`, `servers[].files[].source`, `logging.file`) are resolved against the config file's directory; `~` and `~/...` are expanded to your home directory.
 
 A first run needs each server's host key in `known_hosts`. If it is missing, the error includes the SHA-256 fingerprint and the exact `ssh-keyscan -H ... >> ~/.ssh/known_hosts` command to add it.
@@ -165,6 +167,10 @@ A missing local file is treated as an empty list, so the first run bootstraps th
 
 Concurrent runs are refused. A run holds an exclusive lock on a hidden `.<name>.lock` file next to the config, where `<name>` is the config file name without its extension, from the moment the configuration is loaded until every write and post-write command has finished, so a cron job and a manual run cannot interleave their reads and writes. For `domsync.yaml` that file is `.domsync.lock`; two configs with different file names get different locks and can run at the same time. On Windows the file is also marked with the hidden attribute, since a leading dot alone does not hide it there. The lock file stays on disk after the run; the lock itself is released by the operating system when the process exits, including after a crash.
 
+Each local list, provider and rendered snapshot is limited to 10 MiB. The same limit applies separately to stdout and stderr of each SSH command. Commands that exceed the limit fail. A timeout includes channel setup and closes the SSH connection to that server. Later servers still run.
+
+Before writing, domsync rechecks both files. It checks the provider again after upload and the local file just before replacement. If an edit is detected, that pair stops. A completed provider write stays in place if a later local write fails. The checks cannot exclude changes between the last check and rename. Avoid simultaneous edits by other tools.
+
 ### Provider file validation
 
 When reading the provider file from a server, domsync ignores blank lines and lines starting with `#` or `//`. Every other line must be a valid pattern; otherwise that pair fails with the file, line number and offending text, and nothing is written for it. Duplicate patterns are collapsed. A bare `[media]` header on the server is therefore an error, not a domain.
@@ -211,9 +217,11 @@ File (pair) keys:
 
 Two pairs may not share a `source` (resolved absolute path): both would rewrite it, so the config is rejected naming both positions. Two pairs on the same server may not share a `target`; the same path on two different servers is fine. Relative paths resolve against the config file's directory and `~` expands to your home, as described in Quick start.
 
-`post_write.run` values:
+Keep the log, lock and enabled sources separate from each other, the config and SSH files. Checks include local file identities and symlinked parents. On macOS and Windows the path comparison also ignores case. Use clean absolute provider paths without dot segments or repeated slashes. The backup suffix cannot contain a slash. Enabled backup names are reserved alongside targets per server. For multiple pairs, sync checks resolved remote paths before writing. Section names in `other_section` cannot have surrounding whitespace.
 
-- `on_change` - run the commands when at least one pair on this server changed something, on the server or locally.
+The `post_write.run` setting accepts these values.
+
+- `on_change` - run the commands after at least one confirmed local or remote write on this server, including a confirmed write followed by a failure.
 - `always` - run them after every non-dry-run sync of the server, including a run with no changes and a run in which a pair failed.
 - `never` - never run them.
 
@@ -274,6 +282,8 @@ domsync update          # download, verify SHA-256 and replace the binary
 domsync update --check  # check and report only; changes nothing
 ```
 
+Use `domsync update --check` for a preview. Combining `--dry-run` with `update` returns code 4. Installation only proceeds for a newer semantic version. An equal or older release leaves the binary untouched. Development builds without a comparable version cannot self-update.
+
 `domsync update --check` prints the current version and either the available version or `Обновлений нет`. `update.check: false` does not affect these explicit commands.
 
 domsync does not replace binaries installed by Homebrew or npm. The install method is detected from the resolved executable path, and for those installs it prints this and exits with code 4 (the message itself is Russian):
@@ -297,7 +307,7 @@ domsync --dry-run uninstall   # print what would be removed and change nothing
 
 Enter, or anything other than `y`, `yes`, `д` or `да`, cancels and exits with code 4. Without a terminal the question cannot be asked, so `--yes` is required.
 
-The install method is detected the same way as for updates. Homebrew and npm installs are removed through the package manager: domsync runs `brew uninstall --cask --zap domsync` or `npm uninstall -g @domsync/domsync` itself and then removes the cache directory. The cask declares a `zap` stanza for that directory, so `brew uninstall --cask --zap domsync` is just as complete without this command. On Windows a running npm package cannot delete itself, so the command prints the npm command and exits 4; the same happens when `brew` or `npm` is not on `PATH`, except the cache directory is still removed.
+The install method is detected the same way as for updates. Homebrew and npm installs are removed through the package manager: domsync runs `brew uninstall --cask --zap domsync` or `npm uninstall -g @domsync/domsync` itself and then removes the cache directory. The cask declares a `zap` stanza for that directory, so `brew uninstall --cask --zap domsync` is just as complete without this command. Before removing a managed install, domsync checks the resolved binary against `brew --caskroom domsync` or `npm root -g`. A local npm install, an unavailable manager or an unrecognized layout stops automatic removal with code 4 and leaves the cache intact. For a confirmed global npm install on Windows the running package cannot delete itself. The command removes the cache, prints the manual command and exits 4.
 
 The empty hidden `.<name>.lock` beside a config (`.domsync.lock` for `domsync.yaml`) is a run lock, not an install artifact; it goes away with the config.
 
@@ -329,6 +339,7 @@ domsync: 42 домена, 7 секций
 `--dry-run` still connects to every enabled server and reads the current provider files; it skips both writes and all commands. It is not an offline mode.
 
 - `--json` writes a single JSON object to stdout; errors after argument parsing are JSON as well. Top-level fields are `ok`, `changed`, `dry_run`, `total`, `sections`, `servers`, `warnings`, `update` and `error`; each server carries `name`, `host`, `ok`, `changed`, `skipped`, `skipped_pairs`, `files`, `commands` and `error`; each file carries `source`, `target`, `ok`, `changed`, `total`, `sections`, `router`, `local`, `warnings` and `error`.
+- A file delta's `changed` indicates a planned difference. Its `written` flag confirms a successful write. A router delta can include `unverified: true` if the outcome could not be confirmed. File, server and run summaries count confirmed changes except during a dry run, when they show the preview. Log counters count confirmed writes.
 - `--quiet` prints only errors; `--verbose` adds update-check failures to the warnings; `--strict` treats local warnings as errors.
 
 ## Security
@@ -376,7 +387,7 @@ Tagging `v*` runs `.github/workflows/release.yml`. Maintainers need:
 - A `neiromaster/homebrew-tap` repository and a `HOMEBREW_TAP_TOKEN` secret with write access to it, used by the cask publisher.
 - A **public** repository. The Scorecard workflow sets `publish_results: true`, which requires public visibility.
 
-GoReleaser builds the archives, `checksums.txt`, the cosign bundle and SBOMs, publishes the GitHub release and the Homebrew cask; the release workflow adds build provenance attestations and then publishes the npm packages.
+GoReleaser publishes the GitHub release and generates the Homebrew cask locally. After attestation, independent Homebrew and npm jobs consume outputs from that build. The Homebrew job only updates the tap for the latest release. The npm job checks the manifest against the build digest and verifies each downloaded archive before extraction. Retry the failed job to resume that channel.
 
 ## Contributing
 

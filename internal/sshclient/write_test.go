@@ -51,7 +51,7 @@ func TestWriteFileAtomicBackupAndReadBack(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res, err := c.WriteFileAtomic(context.Background(), path, []byte("new\n"), WriteOptions{Mode: 0o640, Backup: true, BackupSuffix: ".domsync.bak"})
+	res, err := c.WriteFileAtomic(context.Background(), path, []byte("new\n"), WriteOptions{Expected: []byte("old\n"), Mode: 0o640, Backup: true, BackupSuffix: ".domsync.bak"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestWriteFileAtomicFailureKeepsOriginal(t *testing.T) {
 		_ = probe.Close()
 		t.Skip("directory stayed writable (running as root)")
 	}
-	if _, err := c.WriteFileAtomic(context.Background(), path, []byte("new\n"), WriteOptions{Mode: 0o644}); err == nil {
+	if _, err := c.WriteFileAtomic(context.Background(), path, []byte("new\n"), WriteOptions{Expected: []byte("old\n"), Mode: 0o644}); err == nil {
 		t.Fatal("expected failure")
 	}
 	if got, _ := os.ReadFile(path); string(got) != "old\n" {
@@ -117,7 +117,7 @@ func TestWriteFileAtomicFollowsSymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	res, err := c.WriteFileAtomic(context.Background(), link, []byte("new\n"), WriteOptions{Mode: 0o644, Backup: true, BackupSuffix: ".bak"})
+	res, err := c.WriteFileAtomic(context.Background(), link, []byte("new\n"), WriteOptions{Expected: []byte("old\n"), Mode: 0o644, Backup: true, BackupSuffix: ".bak"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestWriteFileAtomicBackupFailureKeepsOriginal(t *testing.T) {
 		_ = probe.Close()
 		t.Skip("backup directory stayed writable (running as root)")
 	}
-	if _, err := c.WriteFileAtomic(context.Background(), path, []byte("new\n"), WriteOptions{Mode: 0o644, Backup: true, BackupSuffix: ".domsync.bak"}); err == nil {
+	if _, err := c.WriteFileAtomic(context.Background(), path, []byte("new\n"), WriteOptions{Expected: []byte("old\n"), Mode: 0o644, Backup: true, BackupSuffix: ".domsync.bak"}); err == nil {
 		t.Fatal("expected failure")
 	}
 	if got, _ := os.ReadFile(path); string(got) != "old\n" {
@@ -182,7 +182,7 @@ func TestWriteFileAtomicDirectoryTarget(t *testing.T) {
 	if err := os.Mkdir(target, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err := c.WriteFileAtomic(context.Background(), target, []byte("new\n"), WriteOptions{Mode: 0o644})
+	_, err := c.WriteFileAtomic(context.Background(), target, []byte("new\n"), WriteOptions{Expected: []byte("old\n"), Mode: 0o644})
 	if err == nil || !strings.Contains(err.Error(), "directory") {
 		t.Fatalf("error = %v, want directory message", err)
 	}
@@ -203,7 +203,7 @@ func TestWriteFileAtomicNoBackupLeavesCwdAlone(t *testing.T) {
 	}
 	cwd := t.TempDir()
 	t.Chdir(cwd)
-	if _, err := c.WriteFileAtomic(context.Background(), path, []byte("new\n"), WriteOptions{Mode: 0o644}); err != nil {
+	if _, err := c.WriteFileAtomic(context.Background(), path, []byte("new\n"), WriteOptions{Expected: []byte("old\n"), Mode: 0o644}); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "new\n" {
@@ -238,3 +238,48 @@ func TestWriteFileAtomicHostilePath(t *testing.T) {
 }
 
 var _ = errors.Is
+
+func TestBackupDoesNotOverwriteHardLink(t *testing.T) {
+	c := dial(t)
+	dir := t.TempDir()
+	p, other := filepath.Join(dir, "one"), filepath.Join(dir, "other")
+	if err := os.WriteFile(p, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(other, p+".domsync.bak"); err != nil {
+		t.Skip(err)
+	}
+	if _, err := c.WriteFileAtomic(t.Context(), p, []byte("new"), WriteOptions{Expected: []byte("old"), Backup: true}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(other); err != nil || string(b) != "keep" {
+		t.Fatalf("other=%q err=%v", b, err)
+	}
+}
+
+func TestNoStaleBackupReport(t *testing.T) {
+	c := dial(t)
+	p := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(p+".domsync.bak", []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.WriteFileAtomic(t.Context(), p, []byte("new"), WriteOptions{Backup: true})
+	if err != nil || res.BackupPath != "" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+}
+
+func TestTruncatedUploadDoesNotReplace(t *testing.T) {
+	c := dial(t)
+	p := filepath.Join(t.TempDir(), "target")
+	result, err := c.runWithStdin(t.Context(), writeScript(p, "", 0600, nil, 10), strings.NewReader("short"), 0)
+	if err != nil || result.ExitCode == 0 {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("truncated target: %v", err)
+	}
+}

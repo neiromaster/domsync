@@ -55,6 +55,13 @@ func Apply(ctx context.Context, opts ApplyOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	newer, err := newerRelease(release.TagName, opts.Current)
+	if err != nil {
+		return "", err
+	}
+	if !newer {
+		return opts.Current, nil
+	}
 	archiveName := AssetName(release.TagName, opts.GOOS, opts.GOARCH)
 	archiveURL, checksumsURL := assetURLs(release.Assets, archiveName)
 	if archiveURL == "" {

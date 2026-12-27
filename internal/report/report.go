@@ -39,14 +39,15 @@ type FileResult struct {
 }
 
 type FileDelta struct {
-	Path    string   `json:"path"`
-	Changed bool     `json:"changed"`
-	Written bool     `json:"written,omitempty"`
-	Skipped bool     `json:"skipped,omitempty"`
-	Added   []string `json:"added"`
-	Removed []string `json:"removed"`
-	Moved   []Move   `json:"moved,omitempty"`
-	Backup  string   `json:"backup,omitempty"`
+	Unverified bool     `json:"unverified,omitempty"`
+	Path       string   `json:"path"`
+	Changed    bool     `json:"changed"`
+	Written    bool     `json:"written,omitempty"`
+	Skipped    bool     `json:"skipped,omitempty"`
+	Added      []string `json:"added"`
+	Removed    []string `json:"removed"`
+	Moved      []Move   `json:"moved,omitempty"`
+	Backup     string   `json:"backup,omitempty"`
 }
 
 type Move struct {

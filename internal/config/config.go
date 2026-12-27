@@ -276,7 +276,10 @@ func (c *Config) validate() error {
 	if err := c.validateShape(); err != nil {
 		return err
 	}
-	return c.validateFilesystem()
+	if err := c.validateFilesystem(); err != nil {
+		return err
+	}
+	return c.validatePaths()
 }
 
 func (c *Config) validateShape() error {
@@ -336,6 +339,13 @@ func (c *Config) validateShape() error {
 				return fmt.Errorf("%s.target %q is already used by %s", pairLabel, pair.Target, previous)
 			}
 			targets[pair.Target] = pairLabel + ".target"
+			if pair.BackupEnabled() {
+				backup := pair.Target + pair.BackupSuffix
+				if prev, ok := targets[backup]; ok {
+					return fmt.Errorf("%s.backup %q is already used by %s", pairLabel, backup, prev)
+				}
+				targets[backup] = pairLabel + ".backup"
+			}
 		}
 	}
 	return nil
@@ -350,6 +360,15 @@ func validatePair(label string, pair Pair) error {
 	}
 	if strings.HasSuffix(pair.Target, "/") {
 		return fmt.Errorf("%s.target must not end with '/', got %q", label, pair.Target)
+	}
+	if path.Clean(pair.Target) != pair.Target || strings.ContainsAny(pair.Target, "\x00\r\n") {
+		return fmt.Errorf("%s.target must be a clean path without line breaks or NUL", label)
+	}
+	if pair.BackupEnabled() && strings.ContainsAny(pair.BackupSuffix, "/\x00\r\n") {
+		return fmt.Errorf("%s.backup_suffix must be a filename suffix", label)
+	}
+	if strings.TrimSpace(pair.OtherSection) != pair.OtherSection {
+		return fmt.Errorf("%s.other_section must not have surrounding whitespace", label)
 	}
 	if pair.OtherSection == "" {
 		return fmt.Errorf("%s.other_section must not be empty", label)

@@ -28,6 +28,7 @@ type fakeRunner struct {
 	cmdErr   error
 }
 
+func (f *fakeRunner) ResolvePath(_ context.Context, p string) (string, error) { return p, nil }
 func (f *fakeRunner) ReadFile(_ context.Context, p string) ([]byte, error) {
 	if err, ok := f.readErrs[p]; ok {
 		return nil, err
@@ -446,7 +447,7 @@ func TestSyncLocalOnlyRewriteDoesNotRenderWritten(t *testing.T) {
 
 func TestSyncRefusesWhenAnotherRunHoldsTheConfigLock(t *testing.T) {
 	cfgPath, _ := setupOne(t, "[media]\n+.a.com\n", "# [media]\n+.a.com\n")
-	held, err := acquireRunLock(lockPath(cfgPath))
+	held, err := acquireRunLock(config.LockPath(cfgPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,5 +701,113 @@ func TestSyncExitCodeIsFirstFailureInOrder(t *testing.T) {
 	later := fileResult(t, rep, 0, 1)
 	if later.OK || later.Error == nil || later.Error.Code != 3 {
 		t.Fatalf("later = %+v", later)
+	}
+}
+
+func TestValidateDuplicateRules(t *testing.T) {
+	for _, data := range []string{"x.com\nX.com\n", "-x.com\n-x.com\n"} {
+		cfg, _ := setupOne(t, data, "")
+		r, err := validate(cfg)
+		if err != nil || r.failureCode() != 2 {
+			t.Fatalf("%q: %+v %v", data, r, err)
+		}
+	}
+}
+func TestOversizedSnapshotStopsBothWrites(t *testing.T) {
+	local := "#" + strings.Repeat("x", maxLocalSize-10) + "\nx.com\n"
+	cfg, f := setupOne(t, local, "remote.example\n")
+	_, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg}, dialRunners(t, map[string]*fakeRunner{"router": f}))
+	if ExitCode(err) != 2 || len(f.writes) != 0 || len(f.commands) != 0 || string(mustRead(t, filepath.Join(filepath.Dir(cfg), "domains.txt"))) != local {
+		t.Fatalf("oversized merge applied: %v", err)
+	}
+}
+
+type editingRunner struct {
+	*fakeRunner
+	afterRead, afterWrite func()
+}
+
+func (r *editingRunner) ReadFile(ctx context.Context, p string) ([]byte, error) {
+	b, err := r.fakeRunner.ReadFile(ctx, p)
+	if r.afterRead != nil {
+		r.afterRead()
+		r.afterRead = nil
+	}
+	return b, err
+}
+func (r *editingRunner) WriteFileAtomic(ctx context.Context, p string, b []byte, o sshclient.WriteOptions) (sshclient.WriteResult, error) {
+	res, err := r.fakeRunner.WriteFileAtomic(ctx, p, b, o)
+	if r.afterWrite != nil {
+		r.afterWrite()
+	}
+	return res, err
+}
+func TestSyncConflicts(t *testing.T) {
+	for _, tc := range []string{"edit", "create", "delete", "remote", "after write"} {
+		t.Run(tc, func(t *testing.T) {
+			cfg, f := setupOne(t, "a.com\n", "b.com\n")
+			p := filepath.Join(filepath.Dir(cfg), "domains.txt")
+			remove := func() {
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := &editingRunner{fakeRunner: f}
+			edit := func() { writeTestFile(t, p, "edited.com\n") }
+			switch tc {
+			case "edit":
+				r.afterRead = edit
+			case "create":
+				remove()
+				r.afterRead = func() { writeTestFile(t, p, "") }
+			case "delete":
+				r.afterRead = remove
+			case "remote":
+				r.afterRead = func() { f.files["/remote/domains.txt"] = []byte("edited.com\n") }
+			case "after write":
+				r.afterWrite = edit
+			}
+			rep, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg}, func(context.Context, config.Server) (Runner, error) { return r, nil })
+			partial := tc == "after write"
+			if err == nil || rep.Changed != partial || (len(f.writes) > 0) != partial || (len(f.commands) > 0) != partial {
+				t.Fatalf("err=%v writes=%v commands=%v", err, f.writes, f.commands)
+			}
+			if (partial || tc == "edit") && string(mustRead(t, p)) != "edited.com\n" {
+				t.Fatal("edit lost")
+			}
+		})
+	}
+}
+
+func TestWriteFailureSkipsOnChange(t *testing.T) {
+	cfg, f := setupOne(t, "a.com\n", "b.com\n")
+	f.writeErr = errors.New("write refused")
+	rep, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg}, dialRunners(t, map[string]*fakeRunner{"router": f}))
+	if ExitCode(err) != 3 || rep.Changed || len(f.commands) > 0 || sumDeltas(rep).routerAdded != 0 {
+		t.Fatalf("err=%v log=%s", err, logLine(rep))
+	}
+}
+
+func TestDuplicateFailsBeforeRemoteRead(t *testing.T) {
+	cfg, f := setupOne(t, "x.com\nX.com\n", "")
+	f.readErrs["/remote/domains.txt"] = errors.New("remote failure")
+	_, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg}, dialRunners(t, map[string]*fakeRunner{"router": f}))
+	if ExitCode(err) != 2 {
+		t.Fatalf("expected duplicate validation, got %v", err)
+	}
+}
+
+type unverifiedRunner struct{ *fakeRunner }
+
+func (r unverifiedRunner) WriteFileAtomic(context.Context, string, []byte, sshclient.WriteOptions) (sshclient.WriteResult, error) {
+	return sshclient.WriteResult{Unverified: true, BackupPath: "/saved"}, sshclient.ErrVerify
+}
+
+func TestUnverifiedWritePreservesBackup(t *testing.T) {
+	cfg, f := setupOne(t, "new.com\n", "old.com\n")
+	rep, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg}, func(context.Context, config.Server) (Runner, error) { return unverifiedRunner{f}, nil })
+	delta := onlyFile(t, rep).Router
+	if ExitCode(err) != 3 || rep.Changed || !delta.Unverified || delta.Written || delta.Backup != "/saved" || len(f.commands) != 0 {
+		t.Fatalf("delta=%+v err=%v commands=%v", delta, err, f.commands)
 	}
 }
