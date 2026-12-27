@@ -24,38 +24,57 @@ type localPath struct {
 	writable    bool
 }
 
+type localPaths []localPath
+
+func (paths localPaths) check(name, field string, writable bool) (localPath, error) {
+	info, err := os.Stat(name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return localPath{}, fmt.Errorf("%s: %w", field, err)
+	}
+	resolved, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return localPath{}, fmt.Errorf("%s: %w", field, err)
+		}
+		if fi, e := os.Lstat(name); e == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return localPath{}, fmt.Errorf("%s: dangling symlink %q", field, name)
+		}
+		resolved = name
+		if dir, e := filepath.EvalSymlinks(filepath.Dir(name)); e == nil {
+			resolved = filepath.Join(dir, filepath.Base(name))
+		}
+	}
+	for _, prev := range paths {
+		if !prev.writable && !writable {
+			continue
+		}
+		if prev.name == resolved || ((runtime.GOOS == "windows" || runtime.GOOS == "darwin") && strings.EqualFold(prev.name, resolved)) || (prev.info != nil && info != nil && os.SameFile(prev.info, info)) {
+			return localPath{}, fmt.Errorf("%s %q conflicts with %s", field, name, prev.field)
+		}
+	}
+	return localPath{resolved, field, info, writable}, nil
+}
+
+// CanUseCache keeps optional update checks from overwriting a file reserved by the run.
+func (c *Config) CanUseCache(name string) bool {
+	if name == "" {
+		return false
+	}
+	_, err := c.paths.check(name, "update cache", true)
+	return err == nil
+}
+
 func (c *Config) validatePaths() error {
-	var paths []localPath
+	c.paths = nil
 	add := func(name, field string, writable bool) error {
 		if name == "" {
 			return nil
 		}
-		info, err := os.Stat(name)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("%s: %w", field, err)
-		}
-		resolved, err := filepath.EvalSymlinks(name)
+		p, err := c.paths.check(name, field, writable)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("%s: %w", field, err)
-			}
-			if fi, e := os.Lstat(name); e == nil && fi.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("%s: dangling symlink %q", field, name)
-			}
-			resolved = name
-			if dir, e := filepath.EvalSymlinks(filepath.Dir(name)); e == nil {
-				resolved = filepath.Join(dir, filepath.Base(name))
-			}
+			return err
 		}
-		for _, prev := range paths {
-			if !prev.writable && !writable {
-				continue
-			}
-			if prev.name == resolved || ((runtime.GOOS == "windows" || runtime.GOOS == "darwin") && strings.EqualFold(prev.name, resolved)) || (prev.info != nil && info != nil && os.SameFile(prev.info, info)) {
-				return fmt.Errorf("%s %q conflicts with %s", field, name, prev.field)
-			}
-		}
-		paths = append(paths, localPath{resolved, field, info, writable})
+		c.paths = append(c.paths, p)
 		return nil
 	}
 	if err := add(c.path, "config", false); err != nil {

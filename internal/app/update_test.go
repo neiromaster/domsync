@@ -83,9 +83,14 @@ func TestRunUpdateCheckPrintsAvailability(t *testing.T) {
 	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
 	withVersion(t, "v1.0.0")
 	srv := newTagServer(t, "v1.1.0")
-	d.newChecker = func() *update.Checker { return stubChecker(t, srv) }
+	checker := stubChecker(t, srv)
+	writeTestFile(t, checker.CachePath, "a.com\n")
+	d.newChecker = func() *update.Checker { return checker }
 	var out, errOut bytes.Buffer
 	code := d.runUpdate(t.Context(), CLI{Update: &UpdateCmd{Check: true}}, &out, &errOut)
+	if got := string(mustRead(t, checker.CachePath)); got != "a.com\n" {
+		t.Fatalf("update --check replaced an unrelated file: %q", got)
+	}
 	if code != 0 {
 		t.Fatalf("code=%d err=%q", code, errOut.String())
 	}
@@ -248,17 +253,40 @@ func TestSyncUpdateCheckRunsOnDryRun(t *testing.T) {
 	withVersion(t, "v1.0.0")
 	srv := newTagServer(t, "v1.1.0")
 	cfgPath, f := setup(t, "[media]\n+.a.com\n", "")
+	checker := stubChecker(t, srv)
 	rep, err := Sync(t.Context(), SyncOptions{
 		ConfigPath:  cfgPath,
 		DryRun:      true,
 		CheckUpdate: true,
-		Checker:     stubChecker(t, srv),
+		Checker:     checker,
 	}, func(context.Context, config.Server) (Runner, error) { return f, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(f.writes) != 0 || rep.Update == nil || !rep.Update.Available {
 		t.Fatalf("writes=%v update=%+v", f.writes, rep.Update)
+	}
+	if _, err := os.Stat(checker.CachePath); !os.IsNotExist(err) {
+		t.Fatalf("dry run wrote update cache: %v", err)
+	}
+}
+
+func TestSyncCacheOverlapsSource(t *testing.T) {
+	withVersion(t, "v1.0.0")
+	srv := newTagServer(t, "v1.1.0")
+	for _, dry := range []bool{false, true} {
+		cfg, runner := setup(t, "a.com\n", "a.com\n")
+		source := filepath.Join(filepath.Dir(cfg), "domains.txt")
+		checker := stubChecker(t, srv)
+		checker.CachePath = source
+		rep, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg, DryRun: dry, Checker: checker, CheckUpdate: true},
+			dialRunners(t, map[string]*fakeRunner{"router": runner}))
+		if err != nil || rep.Update == nil || !rep.Update.Available || rep.Changed {
+			t.Fatalf("dry=%v report=%+v err=%v", dry, rep, err)
+		}
+		if got := string(mustRead(t, source)); got != "a.com\n" || checker.CachePath != source {
+			t.Errorf("dry=%v source=%q checker=%q", dry, got, checker.CachePath)
+		}
 	}
 }
 
@@ -413,5 +441,20 @@ func TestDryRunUpdateRefusesInstallation(t *testing.T) {
 	var out, stderr bytes.Buffer
 	if code := d.run([]string{"--dry-run", "update"}, strings.NewReader(""), &out, &stderr); code != 4 || !strings.Contains(stderr.String(), "--check") {
 		t.Fatalf("code=%d stderr=%s", code, stderr.String())
+	}
+}
+
+func TestUpdateRequiresCosignWhenRequested(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	d := defaultCommands()
+	d.detectInstall = func(string) update.InstallKind { return update.InstallStandalone }
+	d.applyUpdate = func(context.Context, update.ApplyOptions) (string, error) {
+		t.Fatal("installer called without required verifier")
+		return "", nil
+	}
+	var out, stderr bytes.Buffer
+	code := d.run([]string{"update", "--require-signature"}, strings.NewReader(""), &out, &stderr)
+	if code != 4 || !strings.Contains(stderr.String(), "cosign") {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
 	}
 }

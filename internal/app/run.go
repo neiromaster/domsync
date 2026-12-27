@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -34,8 +35,13 @@ func (d commands) run(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 	}
 	ctx, err := parser.Parse(args)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
+		// Kong validates required positional arguments before we print help.
+		var parseErr *kong.ParseError
+		if !cli.Help || !errors.As(err, &parseErr) || parseErr.Context == nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		ctx = parseErr.Context
 	}
 	if cli.Help {
 		if err := ctx.PrintUsage(false); err != nil {
@@ -48,16 +54,22 @@ func (d commands) run(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 		fmt.Fprintf(stdout, "domsync %s\n", version.String())
 		return 0
 	}
-	if ctx.Command() == "update" {
+	switch ctx.Command() {
+	case "update":
 		return d.runUpdate(context.Background(), cli, stdout, stderr)
-	}
-	if ctx.Command() == "validate" {
+	case "validate":
 		return runValidate(cli, stdout, stderr)
-	}
-	if ctx.Command() == "uninstall" {
+	case "uninstall":
 		return d.runUninstall(context.Background(), cli, stdin, stdout, stderr)
+	case "retry-post-write <server>":
+		rep, err := retryPostWrite(context.Background(), cli, dialConfig)
+		return writeRunResult(cli, stdout, stderr, rep, err)
+	case "":
+		return d.runSync(context.Background(), cli, stdout, stderr)
+	default:
+		fmt.Fprintln(stderr, "unknown command:", ctx.Command())
+		return 1
 	}
-	return d.runSync(context.Background(), cli, stdout, stderr)
 }
 
 func (d commands) runSync(ctx context.Context, cli CLI, stdout, stderr io.Writer) int {
@@ -73,6 +85,10 @@ func (d commands) runSync(ctx context.Context, cli CLI, stdout, stderr io.Writer
 		Verbose:     cli.Verbose,
 		Checker:     checker,
 	}, dialConfig)
+	return writeRunResult(cli, stdout, stderr, rep, err)
+}
+
+func writeRunResult(cli CLI, stdout, stderr io.Writer, rep *report.Report, err error) int {
 	if err != nil {
 		code := ExitCode(err)
 		if rep == nil {

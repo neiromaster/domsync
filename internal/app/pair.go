@@ -33,7 +33,8 @@ func syncPair(ctx context.Context, runner Runner, pair config.Pair, dryRun, stri
 	if err != nil {
 		return fail(2, err)
 	}
-	if err := localFile.Validate(); err != nil {
+	prepared, err := localFile.Prepare()
+	if err != nil {
 		return fail(2, err)
 	}
 	remoteBytes, err := readRemote(ctx, runner, pair.Target)
@@ -44,11 +45,7 @@ func syncPair(ctx context.Context, runner Runner, pair config.Pair, dryRun, stri
 	if err != nil {
 		return fail(2, err)
 	}
-	plan, err := domainlist.BuildPlan(domainlist.Input{
-		Local:        localFile,
-		Remote:       remote,
-		OtherSection: pair.OtherSection,
-	})
+	plan, err := prepared.BuildPlan(remote, pair.OtherSection)
 	if err != nil {
 		return fail(2, err)
 	}
@@ -161,13 +158,13 @@ func checkLocal(path string, expected []byte) error {
 	return nil
 }
 
-func remoteConflicts(ctx context.Context, r Runner, pairs []config.Pair) map[int]error {
-	if len(pairs) < 2 {
+func remoteConflicts(ctx context.Context, r Runner, pairs []config.Pair) map[string]error {
+	if len(pairs) == 1 && !pairs[0].BackupEnabled() {
 		return nil
 	}
-	conflicts := make(map[int]error)
-	seen := make(map[string]int)
-	for i, pair := range pairs {
+	conflicts := make(map[string]error)
+	seen := make(map[string]string)
+	for _, pair := range pairs {
 		paths := []string{pair.Target}
 		if pair.BackupEnabled() {
 			paths = append(paths, pair.Target+pair.BackupSuffix)
@@ -175,14 +172,18 @@ func remoteConflicts(ctx context.Context, r Runner, pairs []config.Pair) map[int
 		for _, path := range paths {
 			real, err := r.ResolvePath(ctx, path)
 			if err != nil {
-				conflicts[i] = err
+				conflicts[pair.Target] = err
 				continue
 			}
 			if prev, ok := seen[real]; ok {
-				conflict := fmt.Errorf("files[%d] and files[%d] share remote path %q", prev, i, real)
-				conflicts[prev], conflicts[i] = conflict, conflict
+				if prev == pair.Target {
+					conflicts[pair.Target] = fmt.Errorf("target %q and its backup share remote path %q", pair.Target, real)
+					continue
+				}
+				conflict := fmt.Errorf("targets %q and %q share remote path %q", prev, pair.Target, real)
+				conflicts[prev], conflicts[pair.Target] = conflict, conflict
 			}
-			seen[real] = i
+			seen[real] = pair.Target
 		}
 	}
 	return conflicts

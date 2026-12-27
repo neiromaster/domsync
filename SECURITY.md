@@ -21,8 +21,10 @@ Reports about the following are especially useful:
 - `install.sh` (checksum bypass, unsafe install directory handling);
 - parsing of the local list and the router provider file (`internal/domainlist`) leading to a write the user did not ask for.
 
-Known and documented limitations are not vulnerabilities by themselves: updates are verified with SHA-256 only (cosign bundles and build attestations exist for manual verification), SSH password authentication, `ProxyJump` and the system `ssh` binary are unsupported, and the CLI has no trust-on-first-use mode. See the Security section of the README for the full list.
+Standalone updates always verify SHA-256. With `cosign` installed, the updater also verifies the signed checksum manifest for the selected tag. Use `domsync update --require-signature` to require this check even on machines where `cosign` may be missing.
+
+SSH password authentication, `ProxyJump` and the system `ssh` binary are unsupported. The CLI has no trust-on-first-use mode. See the Security section of the README for details.
 
 ## Release integrity
 
-Every release publishes `checksums.txt`, a cosign keyless signature bundle, GitHub build provenance attestations, and SBOMs. Verification commands are in the README.
+The release workflow publishes `checksums.txt`, a cosign keyless signature bundle and SBOMs. A separate step generates GitHub build provenance attestations. Verification commands are in the README.

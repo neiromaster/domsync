@@ -57,6 +57,7 @@ type Move struct {
 }
 
 type Command struct {
+	Skipped    bool   `json:"skipped,omitempty"`
 	Command    string `json:"command"`
 	ExitCode   int    `json:"exit_code"`
 	Stdout     string `json:"stdout,omitempty"`

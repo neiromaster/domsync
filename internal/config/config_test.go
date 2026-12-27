@@ -581,8 +581,8 @@ servers:
 	}
 }
 
-func TestLoadSameTargetOnDifferentServersIsAllowed(t *testing.T) {
-	path := writeConfig(t, `version: 2
+func TestLoadRemotePathScope(t *testing.T) {
+	const body = `version: 2
 servers:
   - name: router
     host: h
@@ -593,16 +593,38 @@ servers:
       - source: ./domains.txt
         target: /shared.txt
   - name: vps-1
-    host: h
+    host: second
     user: u
     ssh_key: ./key
     known_hosts: ./known_hosts
     files:
       - source: ./second.txt
-        target: /shared.txt
-`)
-	if _, err := Load(path); err != nil {
-		t.Fatal(err)
+        target: /second.txt
+`
+	for _, tc := range []struct {
+		name, endpoint, target string
+		conflict               bool
+	}{
+		{"different hosts", "second", "/shared.txt", false},
+		{"different ports", "h\n    port: 2222", "/shared.txt", false},
+		{"parked", "h\n    enabled: false", "/shared.txt", false},
+		{"different files", "h", "/other", false},
+		{"same endpoint", "h", "/shared.txt", true},
+		{"default port and host case", "H\n    port: 22", "/shared.txt", true},
+		{"backup overlaps target", "h", "/shared.txt.domsync.bak", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := strings.Replace(body, "host: second", "host: "+tc.endpoint, 1)
+			cfg = strings.Replace(cfg, "target: /second.txt", "target: "+tc.target, 1)
+			_, err := Load(writeConfig(t, cfg))
+			if tc.conflict {
+				if err == nil || !strings.Contains(err.Error(), "router") || !strings.Contains(err.Error(), "vps-1") {
+					t.Fatalf("want conflict naming both servers, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

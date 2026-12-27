@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"runtime"
 	"time"
 
@@ -33,6 +34,9 @@ func (d commands) runUpdate(ctx context.Context, cli CLI, stdout, stderr io.Writ
 		return updateFailure(cli, stdout, stderr, "domsync установлен через npm. Обновление: npm i -g @domsync/domsync@latest")
 	}
 	if cli.Update != nil && cli.Update.Check {
+		if cli.Update.RequireSignature {
+			return updateFailure(cli, stdout, stderr, "domsync: --require-signature несовместим с --check")
+		}
 		return d.runUpdateCheck(ctx, cli, stdout, stderr)
 	}
 	return d.runUpdateApply(ctx, cli, execPath, stdout, stderr)
@@ -41,7 +45,9 @@ func (d commands) runUpdate(ctx context.Context, cli CLI, stdout, stderr io.Writ
 func (d commands) runUpdateCheck(ctx context.Context, cli CLI, stdout, stderr io.Writer) int {
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	info, err := d.newChecker().Check(checkCtx, version.Version)
+	checker := *d.newChecker()
+	checker.CachePath = ""
+	info, err := checker.Check(checkCtx, version.Version)
 	if err != nil {
 		return updateFailure(cli, stdout, stderr, "domsync: "+err.Error())
 	}
@@ -62,13 +68,21 @@ func (d commands) runUpdateCheck(ctx context.Context, cli CLI, stdout, stderr io
 }
 
 func (d commands) runUpdateApply(ctx context.Context, cli CLI, execPath string, stdout, stderr io.Writer) int {
+	cosign, err := exec.LookPath("cosign")
+	if err != nil {
+		if !errors.Is(err, exec.ErrNotFound) || (cli.Update != nil && cli.Update.RequireSignature) {
+			return updateFailure(cli, stdout, stderr, "domsync: cosign: "+err.Error())
+		}
+		cosign = ""
+	}
 	tag, err := d.applyUpdate(ctx, update.ApplyOptions{
-		BaseURL: updateBaseURL,
-		Repo:    updateRepo,
-		Current: version.Version,
-		GOOS:    runtime.GOOS,
-		GOARCH:  runtime.GOARCH,
-		Target:  execPath,
+		CosignPath: cosign,
+		BaseURL:    updateBaseURL,
+		Repo:       updateRepo,
+		Current:    version.Version,
+		GOOS:       runtime.GOOS,
+		GOARCH:     runtime.GOARCH,
+		Target:     execPath,
 	})
 	if err != nil {
 		return updateFailure(cli, stdout, stderr, "domsync: "+err.Error())

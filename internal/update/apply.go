@@ -23,16 +23,18 @@ const (
 	maxChecksumsSize   = 1 << 20
 	maxArchiveSize     = 100 << 20
 	checksumsAssetName = "checksums.txt"
+	bundleAssetName    = checksumsAssetName + ".sigstore.json"
 )
 
 type ApplyOptions struct {
-	BaseURL string
-	Repo    string
-	Current string
-	GOOS    string
-	GOARCH  string
-	Target  string
-	Client  *http.Client
+	CosignPath string
+	BaseURL    string
+	Repo       string
+	Current    string
+	GOOS       string
+	GOARCH     string
+	Target     string
+	Client     *http.Client
 }
 
 type releaseAsset struct {
@@ -63,7 +65,8 @@ func Apply(ctx context.Context, opts ApplyOptions) (string, error) {
 		return opts.Current, nil
 	}
 	archiveName := AssetName(release.TagName, opts.GOOS, opts.GOARCH)
-	archiveURL, checksumsURL := assetURLs(release.Assets, archiveName)
+	archiveURL := release.assetURL(archiveName)
+	checksumsURL := release.assetURL(checksumsAssetName)
 	if archiveURL == "" {
 		return "", fmt.Errorf("update: release %s has no asset %q", release.TagName, archiveName)
 	}
@@ -73,6 +76,19 @@ func Apply(ctx context.Context, opts ApplyOptions) (string, error) {
 	checksums, err := download(ctx, client, checksumsURL, opts.Current, maxChecksumsSize)
 	if err != nil {
 		return "", err
+	}
+	if opts.CosignPath != "" {
+		bundleURL := release.assetURL(bundleAssetName)
+		if bundleURL == "" {
+			return "", fmt.Errorf("update: release %s has no %s asset", release.TagName, bundleAssetName)
+		}
+		bundle, err := download(ctx, client, bundleURL, opts.Current, maxChecksumsSize)
+		if err != nil {
+			return "", err
+		}
+		if err := verifyManifest(ctx, opts.CosignPath, opts.Repo, release.TagName, checksums, bundle); err != nil {
+			return "", fmt.Errorf("update: verify release signature: %w", err)
+		}
 	}
 	want, ok := checksumFor(checksums, archiveName)
 	if !ok {
@@ -122,16 +138,13 @@ func fetchRelease(ctx context.Context, client *http.Client, url, current string)
 	return &release, nil
 }
 
-func assetURLs(assets []releaseAsset, archiveName string) (archiveURL, checksumsURL string) {
-	for _, asset := range assets {
-		switch asset.Name {
-		case archiveName:
-			archiveURL = asset.BrowserDownloadURL
-		case checksumsAssetName:
-			checksumsURL = asset.BrowserDownloadURL
+func (r *githubRelease) assetURL(name string) string {
+	for _, asset := range r.Assets {
+		if asset.Name == name {
+			return asset.BrowserDownloadURL
 		}
 	}
-	return archiveURL, checksumsURL
+	return ""
 }
 
 func download(ctx context.Context, client *http.Client, url, current string, limit int64) ([]byte, error) {

@@ -151,6 +151,56 @@ func TestSyncRemoteAlias(t *testing.T) {
 	}
 }
 
+func TestSyncRemoteAliasAcrossServerNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	env := sshtest.Start(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "provider")
+	alias := filepath.Join(dir, "alias")
+	writeTestFile(t, target, "old.com\n")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dir, "domains.txt"), "new.com\n")
+	cfg := writeRunConfig(t, env, dir, target, "")
+	body := string(mustRead(t, cfg))
+	_, server, ok := strings.Cut(body, "  - name: router\n")
+	if !ok {
+		t.Fatal("missing server fixture")
+	}
+	second := strings.NewReplacer("./domains.txt", "./other.txt", target, alias).Replace(server)
+	writeTestFile(t, cfg, body+"  - name: second\n"+second)
+	rep, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg}, dialConfig)
+	if ExitCode(err) != 3 || rep.Changed || rep.Servers[0].OK || rep.Servers[1].OK || string(mustRead(t, target)) != "old.com\n" {
+		t.Fatalf("report=%+v err=%v target=%q", rep, err, mustRead(t, target))
+	}
+}
+
+func TestSyncTargetLinksToOwnBackup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	env := sshtest.Start(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "provider")
+	backup := target + ".domsync.bak"
+	writeTestFile(t, backup, "old.com\n")
+	if err := os.Symlink(backup, target); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(dir, "domains.txt")
+	writeTestFile(t, source, "new.com\n")
+	cfg := writeRunConfig(t, env, dir, target, "")
+	for _, dry := range []bool{true, false} {
+		rep, err := Sync(t.Context(), SyncOptions{ConfigPath: cfg, DryRun: dry}, dialConfig)
+		if ExitCode(err) != 3 || rep.Changed || string(mustRead(t, backup)) != "old.com\n" || string(mustRead(t, source)) != "new.com\n" {
+			t.Errorf("dry=%v err=%v backup=%q source=%q", dry, err, mustRead(t, backup), mustRead(t, source))
+		}
+	}
+}
+
 type concurrentWriter struct {
 	*sshclient.Client
 }

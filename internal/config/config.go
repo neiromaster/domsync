@@ -31,6 +31,7 @@ type Config struct {
 	Update  Update   `yaml:"update"`
 	Servers []Server `yaml:"servers"`
 	path    string
+	paths   localPaths
 }
 
 type Server struct {
@@ -69,6 +70,27 @@ type Logging struct {
 }
 
 func (c *Config) Path() string { return c.path }
+
+type endpoint struct {
+	host, user string
+	port       int
+}
+
+func (s Server) endpoint() endpoint {
+	return endpoint{strings.ToLower(s.Host), s.User, s.Port}
+}
+
+// RemoteFiles includes all active pairs that can address the same remote files.
+func (c *Config) RemoteFiles(s Server) []Pair {
+	var pairs []Pair
+	key := s.endpoint()
+	for _, other := range c.Servers {
+		if other.IsEnabled() && other.endpoint() == key {
+			pairs = append(pairs, other.Files...)
+		}
+	}
+	return pairs
+}
 
 func (s Server) IsEnabled() bool {
 	if s.Enabled == nil {
@@ -288,6 +310,7 @@ func (c *Config) validateShape() error {
 	}
 	names := make(map[string]string, len(c.Servers))
 	sources := make(map[string]string)
+	remotePaths := make(map[endpoint]map[string]string)
 	for i := range c.Servers {
 		server := &c.Servers[i]
 		label := serverLabel(i, *server)
@@ -324,7 +347,15 @@ func (c *Config) validateShape() error {
 		if len(server.Files) == 0 {
 			return fmt.Errorf("%s.files must not be empty", label)
 		}
-		targets := make(map[string]string, len(server.Files))
+		// Parked servers still need internal consistency but reserve no active paths.
+		key := server.endpoint()
+		targets := remotePaths[key]
+		if !server.IsEnabled() || targets == nil {
+			targets = make(map[string]string, len(server.Files))
+			if server.IsEnabled() {
+				remotePaths[key] = targets
+			}
+		}
 		for j := range server.Files {
 			pairLabel := fmt.Sprintf("%s.files[%d]", label, j)
 			if err := validatePair(pairLabel, server.Files[j]); err != nil {
